@@ -110,8 +110,8 @@ func (s *clusterSupportTestSuite) TestForwardAPush() {
 		go func() {
 			defer wg.Done()
 			ownerIdx := index % numClusterInstances
-			senderIdx := s.pickPeer(ownerIdx, index/numClusterInstances)
-			s.NotEqual(ownerIdx, senderIdx, "test setup error: sender must differ from owner")
+			forwarderIdx := s.pickPeer(ownerIdx, index/numClusterInstances)
+			s.NotEqual(ownerIdx, forwarderIdx, "test setup error: forwarder must differ from owner")
 
 			msgFromAppChan := make(chan string, 1)
 			client := NewClient(s.wsgwServerNames[ownerIdx], msgFromAppChan)
@@ -124,7 +124,7 @@ func (s *clusterSupportTestSuite) TestForwardAPush() {
 			s.mockApp.On(mockapp.MockMethodDisconnected, connId)
 			s.Len(s.mockApp.GetCalls(connId), 0)
 
-			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msgToPush)))
+			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(forwarderIdx), connId, toWsMessage(msgToPush)))
 			forwarded.Add(1)
 
 			s.Equal(msgToPush, <-msgFromAppChan)
@@ -176,10 +176,11 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	s.Failf("owner key not cleaned up", "key %s still present", ownerKey)
 }
 
-// TestForwardAndRelayMixed combines forwarded pushes with client→backend relays, with
-// many clients in parallel. Each client owner is on instance A, sender for that
-// client's pushes is on instance B; the client→backend leg stays local on A.
-func (s *clusterSupportTestSuite) TestForwardAndRelayMixed() {
+// TestForwardPushAndRelayMixed combines forwarded pushes with client→app relays, with many clients in parallel. Each
+// client connects to one instance (ownerIdx), while the app pushes to it through another one (forwarderIdx), which has
+// to forward the pushes to the owner. The client's own messages go from the owner directly to the app. The pair of
+// instances varies from client to client.
+func (s *clusterSupportTestSuite) TestForwardPushAndRelayMixed() {
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
 
@@ -199,15 +200,15 @@ func (s *clusterSupportTestSuite) TestForwardAndRelayMixed() {
 			defer wg.Done()
 			start := time.Now()
 			ownerIdx := run % numClusterInstances
-			senderIdx := s.pickPeer(ownerIdx, run/numClusterInstances)
-			s.runForwardAndRelay(ctx, logger, ownerIdx, senderIdx, nrMessagesPerDirection)
+			forwarderIdx := s.pickPeer(ownerIdx, run/numClusterInstances)
+			s.runForwardPushAndRelay(ctx, ownerIdx, forwarderIdx, nrMessagesPerDirection)
 			logger.Info().Int("run", run).Dur("timeTaken", time.Since(start)).Msg("run finished")
 		}()
 	}
 	wg.Wait()
 }
 
-func (s *clusterSupportTestSuite) runForwardAndRelay(ctx context.Context, logger zerolog.Logger, ownerIdx, senderIdx, nrOneWayMessages int) {
+func (s *clusterSupportTestSuite) runForwardPushAndRelay(ctx context.Context, ownerIdx, forwarderIdx, nrOneWayMessages int) {
 	msgFromAppChan := make(chan string, nrOneWayMessages)
 
 	client := NewClient(s.wsgwServerNames[ownerIdx], msgFromAppChan)
@@ -226,7 +227,7 @@ func (s *clusterSupportTestSuite) runForwardAndRelay(ctx context.Context, logger
 
 	go func() {
 		for msg := range msgsToPush {
-			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msg)))
+			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(forwarderIdx), connId, toWsMessage(msg)))
 			wg.Done()
 		}
 	}()
