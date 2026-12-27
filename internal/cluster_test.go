@@ -19,14 +19,18 @@ import (
 // newTestCluster returns the cluster support of the instance "me:1", without its heartbeat and sweeper.
 func newTestCluster(t *testing.T, app *appclient.Client) (*ClusterSupport, *miniredis.Miniredis) {
 	store := miniredis.RunT(t)
+	return newTestInstance(t, store, "me:1", app), store
+}
+
+func newTestInstance(t *testing.T, store *miniredis.Miniredis, addr string, app *appclient.Client) *ClusterSupport {
 	cluster := NewClusterSupport(config.Config{
-		InstanceAddr:    "me:1",
+		InstanceAddr:    addr,
 		ValkeyURL:       "redis://" + store.Addr(),
 		MaxIdleAppConns: 1,
 		Push:            testSettings,
 	}, app)
 	t.Cleanup(cluster.client.Close)
-	return cluster, store
+	return cluster
 }
 
 func pushThrough(cluster *ClusterSupport, connId string) *httptest.ResponseRecorder {
@@ -48,7 +52,7 @@ func TestOwnersAnswerIsPassedOn(t *testing.T) {
 			}))
 			defer owner.Close()
 			cluster, store := newTestCluster(t, nil)
-			require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")))
+			require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")+"/run1"))
 
 			answer := pushThrough(cluster, "c1")
 
@@ -65,7 +69,7 @@ func TestPushToAnUnreachableOwner(t *testing.T) {
 	owner := httptest.NewServer(http.NotFoundHandler())
 	owner.Close()
 	cluster, store := newTestCluster(t, nil)
-	require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")))
+	require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")+"/run1"))
 
 	require.Equal(t, http.StatusBadGateway, pushThrough(cluster, "c1").Code)
 	require.True(t, store.Exists(keyOwner+"c1"))
@@ -87,17 +91,46 @@ func TestSweeperReapsDeadOwners(t *testing.T) {
 	}))
 	defer app.Close()
 	cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
-	for connId, owner := range map[string]string{"c1": "dead:1", "c2": "alive:1"} {
+	for connId, owner := range map[string]string{"c1": "dead:1/run1", "c2": "alive:1/run1"} {
 		require.NoError(t, store.Set(keyOwner+connId, owner))
 		store.HSet(keyConnsByOwner+owner, connId, "")
 	}
-	require.NoError(t, store.Set(keyHeartbeat+"alive:1", "0"))
+	require.NoError(t, store.Set(keyHeartbeat+"alive:1/run1", "0"))
 
 	cluster.sweepOnce(context.Background())
 
 	require.Equal(t, []string{"POST /ws/disconnected/c1"}, notified)
 	require.False(t, store.Exists(keyOwner+"c1"))
-	require.False(t, store.Exists(keyConnsByOwner+"dead:1"))
+	require.False(t, store.Exists(keyConnsByOwner+"dead:1/run1"))
 	require.True(t, store.Exists(keyOwner+"c2"))
 	require.False(t, store.Exists(keySweepLock))
+}
+
+// A crashed instance that is back at the same address is another owner: its heartbeat doesn't keep the connections of
+// the previous run alive.
+func TestSweeperReapsThePreviousRun(t *testing.T) {
+	var notified []string
+	app := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		notified = append(notified, r.Method+" "+r.URL.Path)
+	}))
+	defer app.Close()
+	ctx := context.Background()
+	store := miniredis.RunT(t)
+	previous := newTestInstance(t, store, "me:1", nil)
+	require.NoError(t, previous.writeHeartbeat(ctx))
+	require.NoError(t, previous.registerConnection(ctx, "c1"))
+
+	restarted := newTestInstance(t, store, "me:1", appclient.New(app.URL, app.Client()))
+	store.FastForward(heartbeatTTL)
+	require.NoError(t, restarted.writeHeartbeat(ctx))
+	require.NoError(t, restarted.registerConnection(ctx, "c2"))
+
+	// The app is told that the connection is gone, but it is left to the sweeper, which sends the notification.
+	require.Equal(t, http.StatusGone, pushThrough(restarted, "c1").Code)
+
+	restarted.sweepOnce(ctx)
+
+	require.Equal(t, []string{"POST /ws/disconnected/c1"}, notified)
+	require.False(t, store.Exists(keyOwner+"c1"))
+	require.True(t, store.Exists(keyOwner+"c2"))
 }

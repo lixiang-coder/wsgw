@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,7 +160,7 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	ownerKey := "wsgw:owner:" + string(connId)
 	owner, getErr := s.valkey.Get(ownerKey)
 	s.NoError(getErr)
-	s.Equal(s.wsgwServerNames[0], owner, "owner record must point to the connecting instance")
+	s.True(strings.HasPrefix(owner, s.wsgwServerNames[0]+"/"), "owner record must point to the connecting instance")
 
 	_ = client.disconnect(ctx)
 	<-s.mockApp.OnDisconnect(connId)

@@ -19,6 +19,7 @@ import (
 	"wsgw/pkgs/httppool"
 	"wsgw/pkgs/monitoring"
 
+	"github.com/rs/xid"
 	"github.com/rs/zerolog"
 	"github.com/valkey-io/valkey-go"
 	"github.com/valkey-io/valkey-go/valkeyotel"
@@ -26,18 +27,21 @@ import (
 
 // Valkey key layout
 //
-//   wsgw:owner:{connId}          STRING ownerAddr          — fast lookup when forwarding
-//   wsgw:connections:{ownerAddr} HASH   connId -> ""       — per-owner shard, used by the sweeper
-//   wsgw:heartbeat:{ownerAddr}   STRING ts (TTL)           — owner liveness
-//   wsgw:sweeper:lock            STRING holderAddr (TTL)   — at-most-one sweeper at a time
+//   wsgw:owner:{connId}          STRING ownerId            — fast lookup when forwarding
+//   wsgw:connections:{ownerId}   HASH   connId -> ""       — per-owner shard, used by the sweeper
+//   wsgw:heartbeat:{ownerId}     STRING ts (TTL)           — owner liveness
+//   wsgw:sweeper:lock            STRING holder's ownerId (TTL) — at-most-one sweeper at a time
 //
 // The owner-string and the per-owner shard are written together via MULTI/EXEC on
 // register/deregister. The shard exists so that the sweeper can answer "what does this
 // dead owner own?" without scanning every connection record.
 //
-// ownerAddr is "host:port" — the address peers use to reach the owner over HTTP. We
-// key on the full address (rather than just IP) so multiple instances can coexist on
-// one host (the integration tests do this).
+// ownerId is "host:port/startupId". "host:port" is the address peers use to reach the
+// owner over HTTP: the full address (rather than just IP), so multiple instances can
+// coexist on one host (the integration tests do this). startupId is different each time
+// an instance starts. An instance that crashed and is back at the same address (on
+// Kubernetes: the container restarted, the pod kept its IP) is thus a new owner, and the
+// connections of its previous run are reaped like those of any other dead owner.
 
 const (
 	keyPrefix       = "wsgw:"
@@ -73,8 +77,9 @@ var errForwardFailed = errors.New("failed to forward to connection owner")
 // behaviour. Otherwise, Start launches the heartbeat and sweeper goroutines; Stop tears
 // them down and clears this instance's heartbeat key.
 type ClusterSupport struct {
-	client     valkey.Client
-	myAddr     string
+	client valkey.Client
+	// myId is the ownerId of this instance. See the key layout above.
+	myId       string
 	httpScheme string
 	app        *appclient.Client
 	// peerClient sends the requests to the other instances.
@@ -140,7 +145,7 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 
 	return &ClusterSupport{
 		client:     client,
-		myAddr:     myAddr,
+		myId:       newOwnerId(myAddr),
 		httpScheme: scheme,
 		app:        app,
 		peerClient: peerClient,
@@ -151,11 +156,21 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 	}
 }
 
+func newOwnerId(addr string) string {
+	return addr + "/" + xid.New().String()
+}
+
+// addrOfOwner returns the address where the peers reach the owner.
+func addrOfOwner(ownerId string) string {
+	addr, _, _ := strings.Cut(ownerId, "/")
+	return addr
+}
+
 // Start launches the heartbeat and sweeper goroutines. It also writes an initial heartbeat
 // synchronously so that any connections registered immediately afterwards are not seen as
 // orphans by a fast-moving sweeper on a peer.
 func (c *ClusterSupport) Start(ctx context.Context) error {
-	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster").Str("myAddr", c.myAddr).Logger()
+	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster").Str("myId", c.myId).Logger()
 
 	if err := c.writeHeartbeat(ctx); err != nil {
 		logger.Error().Err(err).Msg("initial heartbeat failed")
@@ -182,7 +197,7 @@ func (c *ClusterSupport) Stop(ctx context.Context) {
 	// TTL will clear the key on its own.
 	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), valkeyTimeout)
 	defer cancel()
-	c.client.Do(delCtx, c.client.B().Del().Key(keyHeartbeat+c.myAddr).Build())
+	c.client.Do(delCtx, c.client.B().Del().Key(keyHeartbeat+c.myId).Build())
 
 	c.client.Close()
 }
@@ -194,8 +209,8 @@ func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract
 
 	cmds := valkey.Commands{
 		c.client.B().Multi().Build(),
-		c.client.B().Set().Key(keyOwner + string(connId)).Value(c.myAddr).Build(),
-		c.client.B().Hset().Key(keyConnsByOwner+c.myAddr).FieldValue().FieldValue(string(connId), "").Build(),
+		c.client.B().Set().Key(keyOwner + string(connId)).Value(c.myId).Build(),
+		c.client.B().Hset().Key(keyConnsByOwner+c.myId).FieldValue().FieldValue(string(connId), "").Build(),
 		c.client.B().Exec().Build(),
 	}
 	for _, resp := range c.client.DoMulti(ctx, cmds...) {
@@ -216,7 +231,7 @@ func (c *ClusterSupport) deregisterConnection(ctx context.Context, connId contra
 	cmds := valkey.Commands{
 		c.client.B().Multi().Build(),
 		c.client.B().Del().Key(keyOwner + string(connId)).Build(),
-		c.client.B().Hdel().Key(keyConnsByOwner + c.myAddr).Field(string(connId)).Build(),
+		c.client.B().Hdel().Key(keyConnsByOwner + c.myId).Field(string(connId)).Build(),
 		c.client.B().Exec().Build(),
 	}
 	for _, resp := range c.client.DoMulti(ctx, cmds...) {
@@ -252,11 +267,12 @@ func (c *ClusterSupport) forwardDisconnect(ctx context.Context, connId contract.
 //   - another one, if the owner couldn't be looked up.
 //
 // If the owner is this instance, the caller should have found the connection locally: the entry is stale. It is cleaned
-// up, and surfaces as errOwnerNotFound. That also keeps requests from being forwarded in circles.
+// up, and surfaces as errOwnerNotFound. So does the entry of a previous run at the address of this instance, but that is
+// left to the sweeper, which also notifies the app. That also keeps requests from being forwarded in circles.
 func (c *ClusterSupport) forward(ctx context.Context, path string, connId contract.ConnectionID, body string) (peerAnswer, error) {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster").Str(contract.ConnectionIDKey, string(connId)).Logger()
 
-	ownerAddr, err := c.lookUpOwner(ctx, connId)
+	ownerId, err := c.lookUpOwner(ctx, connId)
 	if valkey.IsValkeyNil(err) {
 		return peerAnswer{}, errOwnerNotFound
 	}
@@ -265,9 +281,15 @@ func (c *ClusterSupport) forward(ctx context.Context, path string, connId contra
 		return peerAnswer{}, fmt.Errorf("owner lookup: %w", err)
 	}
 
-	if ownerAddr == c.myAddr {
+	if ownerId == c.myId {
 		logger.Warn().Msg("stale self-owned entry — cleaning up")
 		_ = c.deregisterConnection(ctx, connId)
+		return peerAnswer{}, errOwnerNotFound
+	}
+
+	ownerAddr := addrOfOwner(ownerId)
+	if ownerAddr == addrOfOwner(c.myId) {
+		logger.Info().Str("ownerId", ownerId).Msg("the connection belonged to a previous run of this instance")
 		return peerAnswer{}, errOwnerNotFound
 	}
 
@@ -289,7 +311,7 @@ func (c *ClusterSupport) forward(ctx context.Context, path string, connId contra
 
 	resp, err := c.peerClient.Do(req)
 	if err != nil {
-		logger.Error().Err(err).Str("ownerAddr", ownerAddr).Msg("forwarding HTTP call failed")
+		logger.Error().Err(err).Str("ownerId", ownerId).Msg("forwarding HTTP call failed")
 		return peerAnswer{}, errForwardFailed
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -323,7 +345,7 @@ func (c *ClusterSupport) heartbeatLoop(ctx context.Context) {
 
 func (c *ClusterSupport) writeHeartbeat(ctx context.Context) error {
 	cmd := c.client.B().Set().
-		Key(keyHeartbeat + c.myAddr).
+		Key(keyHeartbeat + c.myId).
 		Value(strconv.FormatInt(time.Now().Unix(), 10)).
 		ExSeconds(int64(heartbeatTTL.Seconds())).
 		Build()
@@ -352,7 +374,7 @@ func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 	// auto-releases the lock when the TTL expires.
 	acquireCmd := c.client.B().Set().
 		Key(keySweepLock).
-		Value(c.myAddr).
+		Value(c.myId).
 		Nx().
 		ExSeconds(int64(sweepLockTTL.Seconds())).
 		Build()
@@ -376,12 +398,12 @@ func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 			return
 		}
 		for _, key := range entry.Elements {
-			ownerAddr := key[len(keyConnsByOwner):]
-			if ownerAddr == c.myAddr {
+			ownerId := key[len(keyConnsByOwner):]
+			if ownerId == c.myId {
 				continue
 			}
-			if err := c.reapIfDead(ctx, ownerAddr); err != nil {
-				logger.Warn().Err(err).Str("ownerAddr", ownerAddr).Msg("reap failed")
+			if err := c.reapIfDead(ctx, ownerId); err != nil {
+				logger.Warn().Err(err).Str("ownerId", ownerId).Msg("reap failed")
 			}
 		}
 		cursor = entry.Cursor
@@ -396,15 +418,15 @@ func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 // is done in a Lua script to keep it atomic.
 func (c *ClusterSupport) releaseSweepLock(ctx context.Context) {
 	const script = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
-	cmd := c.client.B().Eval().Script(script).Numkeys(1).Key(keySweepLock).Arg(c.myAddr).Build()
+	cmd := c.client.B().Eval().Script(script).Numkeys(1).Key(keySweepLock).Arg(c.myId).Build()
 	// Also when the sweep was cut short by Stop
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), valkeyTimeout)
 	defer cancel()
 	_ = c.client.Do(ctx, cmd).Error()
 }
 
-func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerAddr string) error {
-	exists, err := c.client.Do(ctx, c.client.B().Exists().Key(keyHeartbeat+ownerAddr).Build()).AsInt64()
+func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
+	exists, err := c.client.Do(ctx, c.client.B().Exists().Key(keyHeartbeat+ownerId).Build()).AsInt64()
 	if err != nil {
 		return fmt.Errorf("heartbeat exists: %w", err)
 	}
@@ -412,10 +434,10 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerAddr string) error
 		return nil
 	}
 
-	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str("ownerAddr", ownerAddr).Logger()
+	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str("ownerId", ownerId).Logger()
 	logger.Info().Msg("owner declared dead — reaping connections")
 
-	connIds, err := c.client.Do(ctx, c.client.B().Hkeys().Key(keyConnsByOwner+ownerAddr).Build()).AsStrSlice()
+	connIds, err := c.client.Do(ctx, c.client.B().Hkeys().Key(keyConnsByOwner+ownerId).Build()).AsStrSlice()
 	if err != nil {
 		return fmt.Errorf("hkeys: %w", err)
 	}
@@ -429,7 +451,7 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerAddr string) error
 			logger.Warn().Err(err).Str(contract.ConnectionIDKey, idStr).Msg("failed to delete owner key")
 		}
 	}
-	if err := c.client.Do(ctx, c.client.B().Del().Key(keyConnsByOwner+ownerAddr).Build()).Error(); err != nil {
+	if err := c.client.Do(ctx, c.client.B().Del().Key(keyConnsByOwner+ownerId).Build()).Error(); err != nil {
 		logger.Warn().Err(err).Msg("failed to delete connections shard")
 	}
 	return nil
