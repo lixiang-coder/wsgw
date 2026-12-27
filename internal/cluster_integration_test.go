@@ -166,14 +166,8 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	<-s.mockApp.OnDisconnect(connId)
 
 	// Deregistration runs in the disconnect path; give it a moment to land in Valkey.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if !s.valkey.Exists(ownerKey) {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	s.Failf("owner key not cleaned up", "key %s still present", ownerKey)
+	s.Eventually(func() bool { return !s.valkey.Exists(ownerKey) },
+		2*time.Second, 20*time.Millisecond, "key %s still present", ownerKey)
 }
 
 // TestForwardPushAndRelayMixed combines forwarded pushes with client→app relays, with many clients in parallel. Each
