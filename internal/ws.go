@@ -468,6 +468,12 @@ func (wsconns *wsConnections) disconnect(connId contract.ConnectionID) bool {
 	return true
 }
 
+// has tells whether the connection is in this instance's registry.
+func (wsconns *wsConnections) has(connId contract.ConnectionID) bool {
+	_, found := wsconns.getConnection(connId)
+	return found
+}
+
 func (wsconns *wsConnections) getConnection(connId contract.ConnectionID) (*connection, bool) {
 	wsconns.wsMapMux.Lock()
 	defer wsconns.wsMapMux.Unlock()

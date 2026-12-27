@@ -23,6 +23,8 @@ type Server struct {
 	server             http.Server
 	createConnectionId func(ctx context.Context) contract.ConnectionID
 	wsConns            *wsConnections
+	// clusterSupport is nil unless cluster mode is on.
+	clusterSupport *ClusterSupport
 	// cancelRequests cancels the context of all requests, those that became WebSockets included.
 	cancelRequests context.CancelFunc
 }
@@ -46,7 +48,13 @@ func (s *Server) SetupAndStart(serverCtx context.Context, configuration config.C
 	if err != nil {
 		panic(err)
 	}
-	r, wsConns := createWsgwRequestHandler(configuration, app, s.createConnectionId)
+	s.clusterSupport = NewClusterSupport(configuration, app)
+	if s.clusterSupport != nil {
+		if err := s.clusterSupport.Start(serverCtx); err != nil {
+			return fmt.Errorf("cluster start: %w", err)
+		}
+	}
+	r, wsConns := createWsgwRequestHandler(configuration, app, s.clusterSupport, s.createConnectionId)
 	s.wsConns = wsConns
 	return s.start(serverCtx, configuration, r, ready)
 }
@@ -108,6 +116,10 @@ func (s *Server) stop(ctx context.Context) error {
 	logger := zerolog.Ctx(ctx).With().Logger()
 	logger.Info().Msg("Shutting down server...")
 	defer s.cancelRequests()
+	if s.clusterSupport != nil {
+		// Last, because the connections deregister themselves from the cluster when they end.
+		defer s.clusterSupport.Stop(ctx)
+	}
 
 	s.wsConns.closeAll()
 	// Closes the listener, and waits for the requests in progress, but not for the WebSockets.
@@ -129,7 +141,7 @@ func (s *Server) stop(ctx context.Context) error {
 	return err
 }
 
-func createWsgwRequestHandler(configuration config.Config, app *appclient.Client, createConnectionId func(ctx context.Context) contract.ConnectionID) (*gin.Engine, *wsConnections) {
+func createWsgwRequestHandler(configuration config.Config, app *appclient.Client, clusterSupport *ClusterSupport, createConnectionId func(ctx context.Context) contract.ConnectionID) (*gin.Engine, *wsConnections) {
 	rootEngine := logging.NewGinEngine()
 
 	rootEngine.Use(logging.RequestLogger("websocketGatewayServer"))
@@ -155,17 +167,18 @@ func createWsgwRequestHandler(configuration config.Config, app *appclient.Client
 			configuration.LoadBalancerAddress,
 			createConnectionId,
 			configuration.AckNewConnWithConnId,
+			clusterSupport,
 		),
 	)
 
 	rootEngine.POST(
 		fmt.Sprintf("%s/:%s", contract.MessagePath, contract.ConnIdPathParamName),
-		pushHandler(wsConns, configuration.MaxPushBytes),
+		pushHandler(wsConns, configuration.MaxPushBytes, clusterSupport),
 	)
 
 	rootEngine.POST(
 		fmt.Sprintf("%s/:%s", contract.DisconnectPath, contract.ConnIdPathParamName),
-		disconnectHandler(wsConns),
+		disconnectHandler(wsConns, clusterSupport),
 	)
 
 	return rootEngine, wsConns

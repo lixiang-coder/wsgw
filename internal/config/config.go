@@ -20,12 +20,18 @@ type Config struct {
 	MaxIdleAppConns int
 	MaxPushBytes    int
 	// ShutdownTimeout is how long the connections, the pushes and the relays have to end after the signal to stop.
-	ShutdownTimeout       time.Duration
-	Push                  PushSettings
-	Connect               ConnectSettings
-	Relay                 RelaySettings
-	AckNewConnWithConnId  bool
-	LoadBalancerAddress   string // TODO: remove this
+	ShutdownTimeout      time.Duration
+	Push                 PushSettings
+	Connect              ConnectSettings
+	Relay                RelaySettings
+	AckNewConnWithConnId bool
+	LoadBalancerAddress  string // TODO: remove this
+	// InstanceAddr is the host:port other cluster members use to reach this instance
+	// over HTTP, to forward requests. When it is empty, NewClusterSupport composes it from
+	// WSGW_INSTANCE_IPADDRESS + WSGW_SERVER_PORT.
+	InstanceAddr string
+	// ValkeyURL turns cluster mode on. When it is empty, the gateway runs as a single instance.
+	ValkeyURL             string
 	OtlpEndpoint          string
 	OtlpServiceNamespace  string
 	OtlpServiceName       string
@@ -158,6 +164,8 @@ func GetConfig(args []string) Config {
 		Relay:                 readRelaySettings(k),
 		AckNewConnWithConnId:  k.Bool("ACK_NEW_CONN_WITH_CONN_ID"),
 		LoadBalancerAddress:   k.String("LOAD_BALANCER_ADDRESS"),
+		InstanceAddr:          k.String("INSTANCE_ADDR"),
+		ValkeyURL:             k.String("VALKEY_URL"),
 		OtlpEndpoint:          k.String("OTLP_ENDPOINT"),
 		OtlpServiceNamespace:  k.String("OTLP_SERVICE_NAMESPACE"),
 		OtlpServiceName:       k.String("OTLP_SERVICE_NAME"),

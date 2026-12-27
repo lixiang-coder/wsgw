@@ -108,6 +108,9 @@ All configuration is via environment variables, prefixed `WSGW_`.
 | `WSGW_RELAY_RETRY_BUDGET_WINDOW` | `PT30S` | The share is counted in consecutive windows of this length. The first retry in each is always allowed. |
 | `WSGW_ACK_NEW_CONN_WITH_CONN_ID` | `false` | Return the connection ID as the `X-WSGW-CONNECTION-ID` header on the `GET /connect` response. |
 | `WSGW_LOAD_BALANCER_ADDRESS` | `""` | Allowed `Origin` for the WS handshake. *Slated for removal.* |
+| `WSGW_VALKEY_URL` | `""` | Valkey for [running several instances](#running-several-instances), e.g. `redis://valkey:6379`. Empty: wsgw runs as a single instance. |
+| `WSGW_INSTANCE_ADDR` | `WSGW_INSTANCE_IPADDRESS`:`WSGW_SERVER_PORT` | `host:port` where the other instances reach this one. Either this or `WSGW_INSTANCE_IPADDRESS` is required with `WSGW_VALKEY_URL`. |
+| `WSGW_INSTANCE_PROTOCOL` | `http` | The protocol the instances use between them. |
 | `WSGW_OTLP_ENDPOINT` | `""` | OTLP/HTTP exporter endpoint for traces & metrics. Empty disables OTel export. |
 | `WSGW_OTLP_SERVICE_NAMESPACE` | `""` | OTel `service.namespace` resource attribute. |
 | `WSGW_OTLP_SERVICE_NAME` | `wsgw` | OTel `service.name` resource attribute. |
@@ -226,6 +229,15 @@ On SIGTERM (or SIGINT, SIGHUP, SIGQUIT), wsgw takes no new connections, and clos
 - **A client that has stopped reading** may not get the `1001`. If a message is still being written to it, wsgw waits 5 seconds, and then drops the connection. The push gets `502`.
 - **Kubernetes** kills the process 30 seconds after the signal by default. wsgw needs up to about 6 seconds on top of `WSGW_SHUTDOWN_TIMEOUT`, mostly to send the last metrics and traces. If you raise the setting, raise `terminationGracePeriodSeconds`, too.
 
+### Running several instances
+
+With `WSGW_VALKEY_URL` set, several wsgw instances can serve one backend, and the backend can call any of them:
+
+- Each instance records in Valkey which connections it has. An instance that gets a `POST /message/{id}` or `POST /disconnect/{id}` for another one's connection forwards it there, and passes on the answer.
+- `502` can then also mean that the instance with the connection couldn't be reached. `500` can mean that Valkey couldn't.
+- Each instance renews a heartbeat in Valkey. When one dies, another notices within about 25 seconds, and sends `POST /ws/disconnected/{id}` for each connection lost. These calls don't carry the headers of the client's connect request, such as `Authorization`: a backend that insists on them won't take the notification.
+- Settings and limits apply per instance.
+
 ## Reference implementations
 
 Two working backends demonstrate the contract end-to-end:
@@ -238,7 +250,6 @@ Two working backends demonstrate the contract end-to-end:
 - **Authentication.** Delegated entirely to the backend's `/ws/connect`.
 - **TLS termination.** Expected to be handled by a load balancer or sidecar.
 - **Message persistence or delivery guarantees.** Frames not delivered to the WebSocket (closed connection, overloaded buffer) surface as HTTP errors to the backend; retry/durability is the backend's concern.
-- **Horizontal scaling of wsgw itself.** wsgw is intended to run as a single instance per application. Scale the application; treat wsgw as a small piece of stateful glue.
 
 ## Status
 

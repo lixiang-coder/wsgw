@@ -1,0 +1,103 @@
+package wsgw
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"wsgw/internal/appclient"
+	"wsgw/internal/config"
+	"wsgw/internal/contract"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+// newTestCluster returns the cluster support of the instance "me:1", without its heartbeat and sweeper.
+func newTestCluster(t *testing.T, app *appclient.Client) (*ClusterSupport, *miniredis.Miniredis) {
+	store := miniredis.RunT(t)
+	cluster := NewClusterSupport(config.Config{
+		InstanceAddr:    "me:1",
+		ValkeyURL:       "redis://" + store.Addr(),
+		MaxIdleAppConns: 1,
+		Push:            testSettings,
+	}, app)
+	t.Cleanup(cluster.client.Close)
+	return cluster, store
+}
+
+func pushThrough(cluster *ClusterSupport, connId string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.POST(fmt.Sprintf("%s/:%s", contract.MessagePath, contract.ConnIdPathParamName), pushHandler(newTestConnections(testSettings), 1024, cluster))
+	return post(engine, contract.MessagePath+"/"+connId)
+}
+
+// The app gets the owner's answer as it is, so that it is told to slow down, whichever instance it pushes through.
+func TestOwnersAnswerIsPassedOn(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusGone, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			owner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status == http.StatusServiceUnavailable {
+					w.Header().Set("Retry-After", "7")
+				}
+				w.WriteHeader(status)
+			}))
+			defer owner.Close()
+			cluster, store := newTestCluster(t, nil)
+			require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")))
+
+			answer := pushThrough(cluster, "c1")
+
+			require.Equal(t, status, answer.Code)
+			if status == http.StatusServiceUnavailable {
+				require.Equal(t, "7", answer.Header().Get("Retry-After"))
+			}
+		})
+	}
+}
+
+// An owner that can't be reached may be back soon: 502, and its entry stays.
+func TestPushToAnUnreachableOwner(t *testing.T) {
+	owner := httptest.NewServer(http.NotFoundHandler())
+	owner.Close()
+	cluster, store := newTestCluster(t, nil)
+	require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")))
+
+	require.Equal(t, http.StatusBadGateway, pushThrough(cluster, "c1").Code)
+	require.True(t, store.Exists(keyOwner+"c1"))
+}
+
+func TestStaleEntryOfThisInstanceIsCleanedUp(t *testing.T) {
+	cluster, store := newTestCluster(t, nil)
+	require.NoError(t, cluster.registerConnection(context.Background(), "c1"))
+
+	require.Equal(t, http.StatusGone, pushThrough(cluster, "c1").Code)
+	require.False(t, store.Exists(keyOwner+"c1"))
+}
+
+// The sweeper tells the app about the connections of an instance without a heartbeat, and leaves the others alone.
+func TestSweeperReapsDeadOwners(t *testing.T) {
+	var notified []string
+	app := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		notified = append(notified, r.Method+" "+r.URL.Path)
+	}))
+	defer app.Close()
+	cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
+	for connId, owner := range map[string]string{"c1": "dead:1", "c2": "alive:1"} {
+		require.NoError(t, store.Set(keyOwner+connId, owner))
+		store.HSet(keyConnsByOwner+owner, connId, "")
+	}
+	require.NoError(t, store.Set(keyHeartbeat+"alive:1", "0"))
+
+	cluster.sweepOnce(context.Background())
+
+	require.Equal(t, []string{"POST /ws/disconnected/c1"}, notified)
+	require.False(t, store.Exists(keyOwner+"c1"))
+	require.False(t, store.Exists(keyConnsByOwner+"dead:1"))
+	require.True(t, store.Exists(keyOwner+"c2"))
+	require.False(t, store.Exists(keySweepLock))
+}

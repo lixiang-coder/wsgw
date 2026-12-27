@@ -30,6 +30,16 @@ spec:
                   name: wsgw-logging
                   key: LOG_IN_BACKGROUND
                   optional: true
+            - name: WSGW_INSTANCE_IPADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # WSGW_INSTANCE_ADDR is what cluster peers use to reach this pod over HTTP.
+            # Composed from podIP + the listening port. Used only if WSGW_VALKEY_URL is set.
+            - name: WSGW_INSTANCE_ADDR
+              value: "$(WSGW_INSTANCE_IPADDRESS):8080"
+            - name: WSGW_INSTANCE_PROTOCOL
+              value: "http"
             - name: WSGW_SERVER_PORT
               value: "8080"
             - name: WSGW_APP_BASE_URL

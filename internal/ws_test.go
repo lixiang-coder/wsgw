@@ -98,8 +98,8 @@ func startConnection(t *testing.T, ws *wsConnections, connId contract.Connection
 func newTestEngine(ws *wsConnections) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.POST(fmt.Sprintf("%s/:%s", contract.MessagePath, contract.ConnIdPathParamName), pushHandler(ws, 1024))
-	engine.POST(fmt.Sprintf("%s/:%s", contract.DisconnectPath, contract.ConnIdPathParamName), disconnectHandler(ws))
+	engine.POST(fmt.Sprintf("%s/:%s", contract.MessagePath, contract.ConnIdPathParamName), pushHandler(ws, 1024, nil))
+	engine.POST(fmt.Sprintf("%s/:%s", contract.DisconnectPath, contract.ConnIdPathParamName), disconnectHandler(ws, nil))
 	return engine
 }
 
@@ -322,7 +322,7 @@ func TestConnectWhileStopping(t *testing.T) {
 		Push:    testSettings,
 		Connect: config.DefaultConnectSettings,
 		Relay:   config.DefaultRelaySettings,
-	}, appclient.New(app.URL, app.Client()), func(context.Context) contract.ConnectionID { return "late" })
+	}, appclient.New(app.URL, app.Client()), nil, func(context.Context) contract.ConnectionID { return "late" })
 	ws.closeAll()
 
 	answer := httptest.NewRecorder()

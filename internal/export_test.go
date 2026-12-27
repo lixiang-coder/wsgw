@@ -12,7 +12,7 @@ import (
 
 // NewHandler returns the gateway's request handler, without a server. It calls the app with httpClient.
 func NewHandler(configuration config.Config, httpClient *http.Client, createConnectionId func(ctx context.Context) contract.ConnectionID) http.Handler {
-	handler, _ := createWsgwRequestHandler(configuration, appclient.New(configuration.AppBaseUrl, httpClient), createConnectionId)
+	handler, _ := createWsgwRequestHandler(configuration, appclient.New(configuration.AppBaseUrl, httpClient), nil, createConnectionId)
 	return handler
 }
 
