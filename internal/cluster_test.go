@@ -95,7 +95,8 @@ func TestSweeperReapsDeadOwners(t *testing.T) {
 	cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
 	for connId, owner := range map[string]string{"c1": "dead:1/run1", "c2": "alive:1/run1"} {
 		require.NoError(t, store.Set(keyOwner+connId, owner))
-		store.HSet(keyConnsByOwner+owner, connId, "")
+		_, err := store.SAdd(keyConnsByOwner+owner, connId)
+		require.NoError(t, err)
 	}
 	require.NoError(t, store.Set(keyHeartbeat+"alive:1/run1", "0"))
 
@@ -143,7 +144,7 @@ func requireRegistered(t *testing.T, cluster *ClusterSupport, store *miniredis.M
 	var persisted []string
 	if store.Exists(keyConnsByOwner + cluster.myId) {
 		var err error
-		persisted, err = store.HKeys(keyConnsByOwner + cluster.myId)
+		persisted, err = store.SMembers(keyConnsByOwner + cluster.myId)
 		require.NoError(t, err)
 	}
 	require.ElementsMatch(t, connIds, persisted)

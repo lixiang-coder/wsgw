@@ -41,7 +41,7 @@ func TestMiniredisAcceptsClusterCommands(t *testing.T) {
 	cmds := valkey.Commands{
 		c.B().Multi().Build(),
 		c.B().Set().Key("owner").Value("1.2.3.4:8080").Build(),
-		c.B().Hset().Key("conns:1.2.3.4:8080").FieldValue().FieldValue("c1", "").Build(),
+		c.B().Sadd().Key("conns:1.2.3.4:8080").Member("c1").Build(),
 		c.B().Exec().Build(),
 	}
 	for i, resp := range c.DoMulti(ctx, cmds...) {

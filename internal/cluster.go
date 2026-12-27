@@ -30,7 +30,7 @@ import (
 // Valkey key layout
 //
 //   wsgw:owner:{connId}          STRING ownerId            — fast lookup when forwarding
-//   wsgw:connections:{ownerId}   HASH   connId -> ""       — the owner's connections, used by the sweeper
+//   wsgw:connections:{ownerId}   SET    connId             — the owner's connections, used by the sweeper
 //   wsgw:heartbeat:{ownerId}     STRING ts (TTL)           — owner liveness
 //   wsgw:sweeper:lock            STRING holder's ownerId (TTL) — at-most-one sweeper at a time
 //
@@ -230,7 +230,7 @@ func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract
 	cmds := valkey.Commands{
 		c.client.B().Multi().Build(),
 		c.client.B().Set().Key(keyOwner + string(connId)).Value(c.myId).Build(),
-		c.client.B().Hset().Key(keyConnsByOwner+c.myId).FieldValue().FieldValue(string(connId), "").Build(),
+		c.client.B().Sadd().Key(keyConnsByOwner + c.myId).Member(string(connId)).Build(),
 		c.client.B().Exec().Build(),
 	}
 	for _, resp := range c.client.DoMulti(ctx, cmds...) {
@@ -257,7 +257,7 @@ func (c *ClusterSupport) deregisterConnection(ctx context.Context, connId contra
 	cmds := valkey.Commands{
 		c.client.B().Multi().Build(),
 		c.client.B().Del().Key(keyOwner + string(connId)).Build(),
-		c.client.B().Hdel().Key(keyConnsByOwner + c.myId).Field(string(connId)).Build(),
+		c.client.B().Srem().Key(keyConnsByOwner + c.myId).Member(string(connId)).Build(),
 		c.client.B().Exec().Build(),
 	}
 	for _, resp := range c.client.DoMulti(ctx, cmds...) {
@@ -463,9 +463,9 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str("ownerId", ownerId).Logger()
 	logger.Info().Msg("owner declared dead — reaping connections")
 
-	connIds, err := c.client.Do(ctx, c.client.B().Hkeys().Key(keyConnsByOwner+ownerId).Build()).AsStrSlice()
+	connIds, err := c.client.Do(ctx, c.client.B().Smembers().Key(keyConnsByOwner+ownerId).Build()).AsStrSlice()
 	if err != nil {
-		return fmt.Errorf("hkeys: %w", err)
+		return fmt.Errorf("smembers: %w", err)
 	}
 
 	for _, idStr := range connIds {
@@ -569,9 +569,9 @@ func (c *ClusterSupport) reconcile(ctx context.Context) error {
 
 // persistedConns returns the connections that Valkey has for this instance.
 func (c *ClusterSupport) persistedConns(ctx context.Context) (map[string]struct{}, error) {
-	connIds, err := c.client.Do(ctx, c.client.B().Hkeys().Key(keyConnsByOwner+c.myId).Build()).AsStrSlice()
+	connIds, err := c.client.Do(ctx, c.client.B().Smembers().Key(keyConnsByOwner+c.myId).Build()).AsStrSlice()
 	if err != nil {
-		return nil, fmt.Errorf("hkeys: %w", err)
+		return nil, fmt.Errorf("smembers: %w", err)
 	}
 	persisted := make(map[string]struct{}, len(connIds))
 	for _, connId := range connIds {
@@ -613,12 +613,11 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 
 	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
 		persistOwners := c.client.B().Mset().KeyValue()
-		persistMine := c.client.B().Hset().Key(keyConnsByOwner + c.myId).FieldValue()
+		persistMine := c.client.B().Sadd().Key(keyConnsByOwner + c.myId).Member(connIdBatch...).Build()
 		for _, connId := range connIdBatch {
 			persistOwners = persistOwners.KeyValue(keyOwner+connId, c.myId)
-			persistMine = persistMine.FieldValue(connId, "")
 		}
-		for _, resp := range c.client.DoMulti(ctx, persistOwners.Build(), persistMine.Build()) {
+		for _, resp := range c.client.DoMulti(ctx, persistOwners.Build(), persistMine) {
 			if err := resp.Error(); err != nil {
 				return fmt.Errorf("register again: %w", err)
 			}
@@ -632,7 +631,7 @@ func (c *ClusterSupport) removeEntries(ctx context.Context, connIds []string) er
 	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
 		for _, resp := range c.client.DoMulti(ctx,
 			c.client.B().Del().Key(ownerKeys(connIdBatch)...).Build(),
-			c.client.B().Hdel().Key(keyConnsByOwner+c.myId).Field(connIdBatch...).Build(),
+			c.client.B().Srem().Key(keyConnsByOwner+c.myId).Member(connIdBatch...).Build(),
 		) {
 			if err := resp.Error(); err != nil {
 				return fmt.Errorf("remove entries: %w", err)
