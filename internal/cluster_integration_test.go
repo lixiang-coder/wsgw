@@ -58,7 +58,7 @@ func (s *clusterSupportTestSuite) TestRelayAMessageToApp() {
 		go func() {
 			defer wg.Done()
 			ownerIdx := index % numClusterInstances
-			client := NewClient(s.wsgwServerNames[ownerIdx], nil)
+			client := NewClient(s.instanceAddrs[ownerIdx], nil)
 			_, err := client.connect(ctx)
 			s.NoError(err)
 
@@ -114,7 +114,7 @@ func (s *clusterSupportTestSuite) TestForwardAPush() {
 			s.NotEqual(ownerIdx, forwarderIdx, "test setup error: forwarder must differ from owner")
 
 			msgFromAppChan := make(chan string, 1)
-			client := NewClient(s.wsgwServerNames[ownerIdx], msgFromAppChan)
+			client := NewClient(s.instanceAddrs[ownerIdx], msgFromAppChan)
 			_, err := client.connect(ctx)
 			s.NoError(err)
 
@@ -151,7 +151,7 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	s.nextConnId = connId
 	s.connIdGenerator = nil
 
-	client := NewClient(s.wsgwServerNames[0], nil)
+	client := NewClient(s.instanceAddrs[0], nil)
 	_, err := client.connect(ctx)
 	s.NoError(err)
 
@@ -160,7 +160,7 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	ownerKey := "wsgw:owner:" + string(connId)
 	owner, getErr := s.valkey.Get(ownerKey)
 	s.NoError(getErr)
-	s.True(strings.HasPrefix(owner, s.wsgwServerNames[0]+"/"), "owner record must point to the connecting instance")
+	s.True(strings.HasPrefix(owner, s.instanceAddrs[0]+"/"), "owner record must point to the connecting instance")
 
 	_ = client.disconnect(ctx)
 	<-s.mockApp.OnDisconnect(connId)
@@ -205,7 +205,7 @@ func (s *clusterSupportTestSuite) TestForwardPushAndRelayMixed() {
 func (s *clusterSupportTestSuite) runForwardPushAndRelay(ctx context.Context, ownerIdx, forwarderIdx, nrOneWayMessages int) {
 	msgFromAppChan := make(chan string, nrOneWayMessages)
 
-	client := NewClient(s.wsgwServerNames[ownerIdx], msgFromAppChan)
+	client := NewClient(s.instanceAddrs[ownerIdx], msgFromAppChan)
 	_, err := client.connect(ctx)
 	s.NoError(err)
 
@@ -281,7 +281,7 @@ func (s *clusterSupportTestSuite) TestDisconnectViaPeer() {
 	defer cancel()
 	s.connIdGenerator = func() contract.ConnectionID { return wsgw.CreateID(ctx) }
 
-	client := NewClient(s.wsgwServerNames[0], nil)
+	client := NewClient(s.instanceAddrs[0], nil)
 	_, err := client.connect(ctx)
 	s.Require().NoError(err)
 	s.mockApp.On(mockapp.MockMethodDisconnected, client.connectionId)
@@ -315,7 +315,7 @@ func (s *clusterSupportTestSuite) TestPushViaPeerBeforeTheWebSocketIsAccepted() 
 		time.Sleep(50 * time.Millisecond) // let the push reach the owner first
 	})
 	msgFromAppChan := make(chan string, 1)
-	client := NewClient(s.wsgwServerNames[0], msgFromAppChan)
+	client := NewClient(s.instanceAddrs[0], msgFromAppChan)
 	_, err := client.connect(ctx)
 	s.Require().NoError(err)
 	s.mockApp.On(mockapp.MockMethodDisconnected, connId)

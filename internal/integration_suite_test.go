@@ -21,7 +21,7 @@ import (
 
 type baseTestSuite struct {
 	suite.Suite
-	wsgwServerName  string
+	wsgwAddr        string
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wsGateway       *wsgw.Server
@@ -43,7 +43,7 @@ func NewBaseTestSuite(ctx context.Context) *baseTestSuite {
 
 func (s *baseTestSuite) startMockApp() {
 	s.mockApp = mockapp.NewMockApp(func() string {
-		return fmt.Sprintf("http://%s", s.wsgwServerName)
+		return fmt.Sprintf("http://%s", s.wsgwAddr)
 	})
 	mockAppStartErr := s.mockApp.Start(s.ctx)
 	if mockAppStartErr != nil {
@@ -85,7 +85,7 @@ func (s *baseTestSuite) SetupSuite() {
 			configuration,
 			func(ctx context.Context, port int, _ func(ctx context.Context) error) {
 				logger.Info().Msg("WsGateway is ready!")
-				s.wsgwServerName = fmt.Sprintf("localhost:%d", port)
+				s.wsgwAddr = fmt.Sprintf("localhost:%d", port)
 				wg.Done()
 			})
 		logger.Warn().Err(err).Msg("error during server start")
@@ -121,7 +121,7 @@ func toWsMessage(content string) mockapp.MessageJSON {
 // postToGateway POSTs body to the gateway's path, as the app would, and returns the response with its body read and
 // closed. A body whose length the HTTP client can't tell in advance is sent in chunks, without Content-Length.
 func (s *baseTestSuite) postToGateway(ctx context.Context, path string, body io.Reader) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s%s", s.wsgwServerName, path), body)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s%s", s.wsgwAddr, path), body)
 	if err != nil {
 		return nil, err
 	}

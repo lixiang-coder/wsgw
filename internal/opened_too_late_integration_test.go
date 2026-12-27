@@ -47,7 +47,7 @@ func (s *openedTooLateTestSuite) TestPushGivesUpBeforeTheWebSocketIsAccepted() {
 		}
 	})
 
-	wsConn, _, err := connectTowsgw(ctx, s.wsgwServerName)
+	wsConn, _, err := connectTowsgw(ctx, s.wsgwAddr)
 	s.Require().NoError(err)
 	defer wsConn.CloseNow()
 

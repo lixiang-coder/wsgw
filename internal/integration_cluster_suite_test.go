@@ -26,7 +26,7 @@ const numClusterInstances = 3
 
 type clusterBaseTestSuite struct {
 	suite.Suite
-	wsgwServerNames []string
+	instanceAddrs   []string
 	wsGateways      []*wsgw.Server
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -42,7 +42,7 @@ func NewClusterBaseTestSuite(ctx context.Context) *clusterBaseTestSuite {
 
 func (s *clusterBaseTestSuite) startMockApp() {
 	s.mockApp = mockapp.NewMockApp(func() string {
-		return fmt.Sprintf("http://%s", s.wsgwServerNames[0])
+		return fmt.Sprintf("http://%s", s.instanceAddrs[0])
 	})
 	if err := s.mockApp.Start(s.ctx); err != nil {
 		panic(err)
@@ -79,9 +79,9 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 		l.Close()
 	}
 
-	s.wsgwServerNames = make([]string, numClusterInstances)
+	s.instanceAddrs = make([]string, numClusterInstances)
 	for i, port := range ports {
-		s.wsgwServerNames[i] = fmt.Sprintf("127.0.0.1:%d", port)
+		s.instanceAddrs[i] = fmt.Sprintf("127.0.0.1:%d", port)
 	}
 
 	s.startMockApp()
@@ -94,7 +94,7 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 		configuration := defaultConfiguration(fmt.Sprintf("http://%s", s.mockApp.GetAppAddress()))
 		configuration.ServerHost = "127.0.0.1"
 		configuration.ServerPort = ports[i]
-		configuration.InstanceAddr = s.wsgwServerNames[i]
+		configuration.InstanceAddr = s.instanceAddrs[i]
 		configuration.ValkeyURL = fmt.Sprintf("redis://%s", s.valkey.Addr())
 		server := wsgw.NewServer(
 			configuration,
@@ -112,7 +112,7 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 				s.ctx,
 				configuration,
 				func(_ context.Context, _ int, _ func(ctx context.Context) error) {
-					logger.Info().Int("instance", i).Str("addr", s.wsgwServerNames[i]).Msg("wsgw instance ready")
+					logger.Info().Int("instance", i).Str("addr", s.instanceAddrs[i]).Msg("wsgw instance ready")
 					wg.Done()
 				},
 			)
@@ -141,7 +141,7 @@ func (s *clusterBaseTestSuite) TearDownSuite() {
 
 // instanceUrl returns the http base URL of the i-th wsgw instance.
 func (s *clusterBaseTestSuite) instanceUrl(i int) string {
-	return fmt.Sprintf("http://%s", s.wsgwServerNames[i])
+	return fmt.Sprintf("http://%s", s.instanceAddrs[i])
 }
 
 // pickPeer returns an instance index that is guaranteed to differ from `owner`.

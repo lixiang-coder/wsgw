@@ -40,7 +40,7 @@ func (s *connectingTestSuite) TestConnectionID() {
 	connId := wsgw.CreateID(ctx)
 	s.nextConnId = connId
 
-	client := NewClient(s.wsgwServerName, nil)
+	client := NewClient(s.wsgwAddr, nil)
 
 	message := toWsMessage("hi")
 
@@ -75,7 +75,7 @@ func (s *connectingTestSuite) TestConnectingWithInvalidCredentials() {
 	connId := wsgw.CreateID(ctx)
 	s.nextConnId = connId
 
-	client := NewClient(s.wsgwServerName, nil)
+	client := NewClient(s.wsgwAddr, nil)
 
 	response, wsConnectErr := client.connect(ctx, &websocket.DialOptions{
 		HTTPHeader: http.Header{
@@ -95,7 +95,7 @@ func (s *connectingTestSuite) TestDisconnection() {
 	connId := wsgw.CreateID(ctx)
 	s.nextConnId = connId
 
-	client := NewClient(s.wsgwServerName, nil)
+	client := NewClient(s.wsgwAddr, nil)
 
 	s.mockApp.ExpectConnDisconn(connId)
 
@@ -152,7 +152,7 @@ func (s *connectingTestSuite) TestConnectionsToTheAppAreReused() {
 	clients := make([]*Client, clientCount)
 	var wg sync.WaitGroup
 	for i := range clients {
-		clients[i] = NewClient(s.wsgwServerName, nil)
+		clients[i] = NewClient(s.wsgwAddr, nil)
 		wg.Go(func() {
 			_, err := clients[i].connect(ctx)
 			s.NoError(err)
@@ -192,7 +192,7 @@ func (s *connectingTestSuite) TestAppMayAnswerWith204() {
 	s.mockApp.On(mockapp.MockMethodMessageReceived, connId, message2)
 
 	msgFromAppChan := make(chan string, 8)
-	client := NewClient(s.wsgwServerName, msgFromAppChan)
+	client := NewClient(s.wsgwAddr, msgFromAppChan)
 	_, err := client.connect(ctx, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{mockapp.NoContentCredential}},
 	})
@@ -221,7 +221,7 @@ func (s *connectingTestSuite) TestConnectRefusedByTheApp() {
 	connId := wsgw.CreateID(ctx)
 	s.nextConnId = connId
 
-	client := NewClient(s.wsgwServerName, nil)
+	client := NewClient(s.wsgwAddr, nil)
 	response, err := client.connect(ctx, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{mockapp.RefusingCredential}},
 	})
@@ -241,7 +241,7 @@ func (s *connectingTestSuite) TestAppClosesTheConnection() {
 	s.nextConnId = connId
 	s.mockApp.ExpectConnDisconn(connId)
 
-	wsConn, _, err := connectTowsgw(ctx, s.wsgwServerName)
+	wsConn, _, err := connectTowsgw(ctx, s.wsgwAddr)
 	s.Require().NoError(err)
 	defer wsConn.CloseNow()
 

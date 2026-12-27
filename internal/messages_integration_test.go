@@ -44,7 +44,7 @@ func (s *messagesTestSuite) TestRelayAMessageToApp() {
 		return wsgw.CreateID(ctx)
 	}
 
-	client := NewClient(s.wsgwServerName, nil)
+	client := NewClient(s.wsgwAddr, nil)
 	_, err := client.connect(ctx)
 	s.NoError(err)
 
@@ -84,7 +84,7 @@ func (s *messagesTestSuite) TestPushAMessageToClient() {
 
 	msgFromAppChan := make(chan string)
 
-	client := NewClient(s.wsgwServerName, msgFromAppChan)
+	client := NewClient(s.wsgwAddr, msgFromAppChan)
 	_, err := client.connect(ctx)
 	s.NoError(err)
 
@@ -114,7 +114,7 @@ func (s *messagesTestSuite) TestPushAMessageToClient() {
 func (s *messagesTestSuite) testRelayAndPushMessages(ctx context.Context, logger zerolog.Logger, nrOneWayMessages int) {
 	msgFromAppChan := make(chan string, nrOneWayMessages)
 
-	client := NewClient(s.wsgwServerName, msgFromAppChan)
+	client := NewClient(s.wsgwAddr, msgFromAppChan)
 	_, err := client.connect(ctx)
 	s.NoError(err)
 
@@ -259,7 +259,7 @@ func (s *messagesTestSuite) TestPushAtTheSizeLimit() {
 			}
 
 			msgFromAppChan := make(chan string, 1)
-			client := NewClient(s.wsgwServerName, msgFromAppChan)
+			client := NewClient(s.wsgwAddr, msgFromAppChan)
 			_, err := client.connect(ctx)
 			s.Require().NoError(err)
 			client.wsConn.SetReadLimit(int64(config.DefaultMaxPushBytes))
@@ -289,7 +289,7 @@ func (s *messagesTestSuite) TestPushAboveTheSizeLimit() {
 				return wsgw.CreateID(ctx)
 			}
 
-			client := NewClient(s.wsgwServerName, nil)
+			client := NewClient(s.wsgwAddr, nil)
 			_, err := client.connect(ctx)
 			s.Require().NoError(err)
 			s.mockApp.On(mockapp.MockMethodDisconnected, client.connectionId)
@@ -324,7 +324,7 @@ func (s *messagesTestSuite) TestPushBeforeTheWebSocketIsAccepted() {
 	}
 
 	msgFromAppChan := make(chan string, 1)
-	client := NewClient(s.wsgwServerName, msgFromAppChan)
+	client := NewClient(s.wsgwAddr, msgFromAppChan)
 	_, err := client.connect(ctx, &websocket.DialOptions{
 		HTTPHeader: http.Header{"Authorization": []string{mockapp.PushOnConnectCredential}},
 	})

@@ -22,19 +22,19 @@ var defaultConnectOptions = &websocket.DialOptions{
 type Client struct {
 	wsConn         *websocket.Conn
 	connectionId   contract.ConnectionID
-	proxyUrl       string
+	wsgwAddr       string
 	msgFromAppChan chan string
 }
 
-func NewClient(proxyUrl string, msgFromAppChan chan string) *Client {
+func NewClient(wsgwAddr string, msgFromAppChan chan string) *Client {
 	return &Client{
-		proxyUrl:       proxyUrl,
+		wsgwAddr:       wsgwAddr,
 		msgFromAppChan: msgFromAppChan,
 	}
 }
 
 func (c *Client) connect(ctx context.Context, connectOptions ...*websocket.DialOptions) (*http.Response, error) {
-	conn, httpResponse, err := connectTowsgw(ctx, c.proxyUrl, connectOptions...)
+	conn, httpResponse, err := connectTowsgw(ctx, c.wsgwAddr, connectOptions...)
 	if err != nil {
 		return httpResponse, err
 	}
@@ -74,10 +74,10 @@ func (c *Client) writeMessage(ctx context.Context, message mockapp.MessageJSON) 
 	return wsjson.Write(ctx, c.wsConn, message)
 }
 
-func connectTowsgw(ctx context.Context, proxyUrl string, connectOptions ...*websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
+func connectTowsgw(ctx context.Context, wsgwAddr string, connectOptions ...*websocket.DialOptions) (*websocket.Conn, *http.Response, error) {
 	options := defaultConnectOptions
 	if connectOptions != nil {
 		options = connectOptions[0]
 	}
-	return websocket.Dial(ctx, fmt.Sprintf("ws://%s%s", proxyUrl, contract.ConnectPath), options)
+	return websocket.Dial(ctx, fmt.Sprintf("ws://%s%s", wsgwAddr, contract.ConnectPath), options)
 }
