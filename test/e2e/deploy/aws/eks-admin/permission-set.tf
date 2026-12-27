@@ -98,13 +98,15 @@ data "aws_iam_policy_document" "tester" {
 
   # --- IAM: no writes
   # EKS checks with the caller's permissions that the roles exist and what is attached to them: the cluster's and the nodes',
-  # and its own service-linked ones. This comes from the documentation, only a real eks-up will show whether it is all needed.
+  # the rounds' when it is associated with the Job's service account (that fails without iam:GetRole), and its own
+  # service-linked ones.
   statement {
     sid     = "ReadRoles"
     actions = ["iam:GetRole", "iam:ListAttachedRolePolicies"]
     resources = [
       aws_iam_role.cluster.arn,
       aws_iam_role.node.arn,
+      aws_iam_role.rounds.arn,
       "arn:aws:iam::${local.account}:role/aws-service-role/*",
     ]
   }

@@ -16,13 +16,13 @@ everything shares 16 cores, and the CPU is full at 256 users.
   doesn't leave the region.
 
 ## 1. The admin setup (Terraform, `test/e2e/deploy/aws/eks-admin`)
-- Written, not applied yet. Its README has the steps. An administrator applies it once.
+- Applied on 2026-12-27. Its README has the steps. An administrator applies it once, and again after changes.
 - It creates the permission set `WsgwEksTest`, a budget alert, and the IAM roles of the cluster, the nodes and the Job that runs
   the rounds.
 - The restricted profile can't write IAM, and in EC2 it can only change what has the tag `Project=wsgw-e2e-eks`.
 
 ## 2. The cluster (Terraform, `test/e2e/deploy/aws/eks`)
-- Written, not run yet. Its README has the details.
+- First created on 2026-12-27, in about 10 minutes. Its README has the details.
 - A root module of its own: `aws-deploy` applies all of `aws/tf`, Cognito included, and its AWS provider (`~> 4.0`) is old.
 - The restricted profile creates it. It keeps its state in the existing S3 bucket, under `wsgw/e2etest/eks/`.
 - Pod Identity gives the Job of section 5 its AWS role. Other pods get none.
@@ -57,9 +57,11 @@ What still differs from a typical production setup, to be stated with the result
 - Clients connect to the gateway directly, without a load balancer or TLS, and from inside the region.
 - The gateway has a node to itself, so that its limit can be measured.
 - No NAT gateway. That doesn't affect the measured traffic, which stays inside the cluster's network.
+- No log collector on the nodes, on purpose: this measures the gateway, not the log pipeline. At `info` level, there is hardly
+  any log per push, so a collector should add little. That hasn't been measured.
 
 ## 4. Images and manifests (both repos)
-- Written, not used on AWS yet. The steps are in the README of section 2.
+- In use since 2026-12-27. The steps are in the README of section 2.
 - ECR repositories `wsgw-e2e/*`, and tasks that push the seven images, tagged with the git commit. They have a Terraform module
   of their own (`test/e2e/deploy/aws/ecr`), so that the images can be there before the cluster is, and survive it.
 - Kustomize overlays for EKS; the minikube manifests stay as they are. They change:
@@ -73,7 +75,7 @@ What still differs from a typical production setup, to be stated with the result
 - Monitoring: Alloy and Prometheus only, traces off. Loki would add load, and the rounds don't need it.
 
 ## 5. The round scripts (`test/e2e/rounds`)
-- Written, not used on AWS yet. Their README has the details.
+- In use on EKS since 2026-12-27. Their README has the details.
 - `CLUSTER=eks` instead of `minikube`, which stays the default.
 - **The results come from metrics**: the driver counts the deliveries of each run, and records when the first and the last one
   arrived and how long the run stood still. So no log has to be at debug level. The scripts only read errors from the logs.
@@ -103,6 +105,35 @@ costs little.
    way.
 4. **Look at Java's warm-up**: one long series at the chosen number of users. The averages leave out four runs, but on the laptop,
    Java was still getting faster in its seventh. On 2 vCPUs, it may take longer.
+
+### Results of the first session (2026-12-27)
+Step 1 passed: no missing messages, no errors, every pod on its node. A round trip takes 0.2-0.3 ms within a zone, and
+0.4-0.7 ms between zones.
+
+Step 2, one block. Averages without Go's first run and Java's first four (at 128 users and more, without the first run of
+each round, as Java was warmed up at 64 users):
+
+| Users | | Pushes/s | Range | Pushing for | Gateway node | App node (busiest) | Driver node |
+|---|---|---|---|---|---|---|---|
+| 64 | Go | 27,506 | 19,521-35,491 | 0.12 s | 60% | 33% | 6% |
+| | Java | 12,346 | 11,263-14,354 | 0.25 s | 85% | 64% | 13% |
+| 128 | Go | 31,832 | 30,857-32,806 | 0.39 s | 84% | 40% | 15% |
+| | Java | 22,048 | 17,313-24,935 | 0.58 s | 96% | 72% | 19% |
+| 256 | Go | 29,730 | 29,417-30,044 | 1.65 s | 96% | 52% | 16% |
+| | Java | 23,994 | 21,360-25,387 | 2.04 s | 98% | 61% | 18% |
+| 512 | Go | 28,348 | 28,025-28,672 | 6.92 s | 99% | 41% | 19% |
+| | Java | **not valid**, see below | | | | | |
+
+- **The gateway's node is the limit** from 256 users on, and the app's and the driver's have room. At 64 and 128 users, the runs
+  are too short for reliable CPU figures.
+- **First impression, not a result yet**: with 2 vCPUs, the gateway takes about 28,000-30,000 pushes per second in Go. Java
+  reached 25,000 in its last two runs at 256 users, and may not have been fully warm.
+- **Java at 512 users was cut off by its driver, not by the gateway.** Java's driver gives up when sending the messages takes more
+  than 5 s (`SEND_MESSAGE_CHUNK_TIMEOUT` in `TestRun.java`), and the app only answers when all are pushed. Go's driver waits
+  90 s. All four runs ended after 5 s, with about half of the messages delivered. Both drivers need the same limit before this
+  is repeated.
+- **Run length**: 256 users give 1.6-2 s of pushing, 512 about 7 s in Go.
+- Step 4, Java's warm-up, is still to do.
 
 **Then the real series**, as a Job:
 
