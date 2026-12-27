@@ -126,7 +126,7 @@ each round, as Java was warmed up at 64 users):
 
 - **The gateway's node is the limit** from 256 users on, and the app's and the driver's have room. At 64 and 128 users, the runs
   are too short for reliable CPU figures.
-- **First impression, not a result yet**: with 2 vCPUs, the gateway takes about 28,000-30,000 pushes per second in Go. Java
+- **First impression** (the real series below has the results): with 2 vCPUs, the gateway takes about 28,000-30,000 pushes per second in Go. Java
   reached 25,000 in its last two runs at 256 users, and may not have been fully warm.
 - **Java at 512 users was cut off by its driver, not by the gateway.** Java's driver gives up when sending the messages takes more
   than 5 s (`SEND_MESSAGE_CHUNK_TIMEOUT` in `TestRun.java`), and the app only answers when all are pushed. Go's driver waits
@@ -153,11 +153,55 @@ Step 4, Java's warm-up, 20 runs at 512 users. All messages arrived, without erro
 **Settings for the real series**: 512 users first, so that Java warms up on the larger runs, then 256. Eight Java runs at 512
 users, of which the first four don't count.
 
-**Then the real series**, as a Job:
+**Then the real series**, as a Job: Go and Java in turns, two blocks, as in section 20. Afterwards, fetch the results with
+`eks-rounds-fetch`, run `eks-down`, and check with `eks-check` that no nodes, disks or load balancers are left.
 
-- At the levels that matter: Go and Java in turns, two blocks, as in section 20. Results go into a new section. They can't be
-  compared directly with section 20, which had one app instance and logged at `debug` level.
-- Fetch the results with `eks-rounds-fetch`. Run `eks-down`, then check that no nodes, disks or load balancers are left.
+## 7. Results of the real series (2026-12-27)
+**With 2 vCPUs, one gateway delivers about 28,000-30,000 pushes per second in Go, and 21,500-24,700 in Java.** Go delivers 31%
+more at 512 users, and 22% more at 256.
+
+    USERS="512 256" BLOCKS=2 GO_RUNS=4 JAVA_RUNS="8 5" task e2e:eks-rounds -- compare
+
+Recording `1227-1152-compare`, 62 minutes. Images: Go `7f97110e8b59`, Java `6ecf323bb29d`. All messages arrived in all 42 runs,
+without errors or failed connections.
+
+| Users | | Block | Pushes/s | Range | Pushing for | Gateway node | App node (busiest) | Driver node |
+|---|---|---|---|---|---|---|---|---|
+| 512 | Go | 1 | 28,130 | 28,032-28,246 | 6.93 s | 99% | 43% | 19% |
+| | | 2 | 28,374 | 28,092-28,710 | 6.87 s | 99% | 43% | 19% |
+| | Java | 1 | 21,451 | 21,088-21,638 | 9.13 s | 100% | 59% | 22% |
+| | | 2 | 21,553 | 20,867-22,080 | 9.13 s | 100% | 57% | 22% |
+| 256 | Go | 1 | 29,912 | 29,149-30,586 | 1.63 s | 96% | 45% | 17% |
+| | | 2 | 30,338 | 29,709-31,324 | 1.61 s | 97% | 47% | 16% |
+| | Java | 1 | 24,522 | 19,865-26,848 | 2.03 s | 98% | 56% | 19% |
+| | | 2 | 24,875 | 24,000-25,803 | 1.96 s | 98% | 56% | 19% |
+
+What it cost, per block (block 1 / block 2). The columns are explained in the [rounds' README](../../../test/e2e/rounds/README.md):
+
+| Users | | Gateway node's CPU per push | App's and gateway's CPU per push | Gateway's memory | App's memory, 3 instances |
+|---|---|---|---|---|---|
+| 512 | Go | 69 / 69 µs | 211 / 210 µs | 209 / 201 MB | 332 / 328 MB |
+| | Java | 91 / 90 µs | 355 / 354 µs | 685 / 640 MB | 2,402 / 2,653 MB |
+| 256 | Go | 63 / 63 µs | 211 / 209 µs | 119 / 117 MB | 223 / 220 MB |
+| | Java | 80 / 77 µs | 326 / 322 µs | 589 / 594 MB | 2,168 / 2,185 MB |
+
+The averages leave out Go's first run of each round, and Java's first four at 512 users and first one at 256.
+
+- **The difference is clear**: it shows up in both blocks, and the blocks differ by less than 2%.
+- **The gateway's node was the limit** in both versions. The app's and the driver's nodes had room.
+  - The 96-98% at 256 users don't mean that it had CPU to spare. They are averages from the first push to the last, and include
+    the edges of a run, where the load rises and falls. In the 0.25 s samples entirely between the two, the node was at 98-100%
+    in every warm run, at both sizes and in both versions.
+  - A full CPU doesn't show how far beyond its limit the gateway was. 512 users probably overload it more than 256: both
+    versions deliver less there, and use more CPU per push (Go about 10%, Java about 15%).
+- **Whole systems are compared**: each gateway runs with the app and the driver in its own language. How the app sends the
+  pushes can still have an influence.
+- **It applies to a gateway with 2 vCPUs.** With more, the difference could be another.
+- **Java's memory** also depends on its heap settings, so it isn't necessarily what it needs.
+- **Java's gateway briefly overflowed its queue for new connections** in 4 of its 26 runs (`overfl`), Go's never. No connection
+  failed.
+- The numbers can't be compared directly with section 20, which had one app instance and logged at `debug` level. Section 3 lists
+  what differs from a production setup.
 
 ## Time and cost
 - Creating the cluster takes 15-20 minutes, and each comparison about 50.
