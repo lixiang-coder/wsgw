@@ -265,9 +265,9 @@ func (s *clusterSupportTestSuite) runForwardPushAndRelay(ctx context.Context, ow
 	s.Equal(msgsToRelay, msgsRelayed)
 }
 
-// postTo POSTs to an instance's path, as the app would, and returns the status of the answer.
-func (s *clusterSupportTestSuite) postTo(ctx context.Context, instance int, path string, connId contract.ConnectionID) int {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s%s/%s", s.instanceUrl(instance), path, connId), nil)
+// postTo POSTs to the path of the instance at instanceUrl, as the app would, and returns the status of the answer.
+func (s *clusterSupportTestSuite) postTo(ctx context.Context, instanceUrl string, path string, connId contract.ConnectionID) int {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s%s/%s", instanceUrl, path, connId), nil)
 	s.Require().NoError(err)
 	response, err := http.DefaultClient.Do(request)
 	s.Require().NoError(err)
@@ -277,16 +277,17 @@ func (s *clusterSupportTestSuite) postTo(ctx context.Context, instance int, path
 
 // TestDisconnectViaPeer: the app may ask any instance to close a connection.
 func (s *clusterSupportTestSuite) TestDisconnectViaPeer() {
+	const ownerIdx, forwarderIdx = 0, 1
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	s.connIdGenerator = func() contract.ConnectionID { return wsgw.CreateID(ctx) }
 
-	client := NewClient(s.instanceAddrs[0], nil)
+	client := NewClient(s.instanceAddrs[ownerIdx], nil)
 	_, err := client.connect(ctx)
 	s.Require().NoError(err)
 	s.mockApp.On(mockapp.MockMethodDisconnected, client.connectionId)
 
-	s.Equal(http.StatusNoContent, s.postTo(ctx, 1, contract.DisconnectPath, client.connectionId))
+	s.Equal(http.StatusNoContent, s.postTo(ctx, s.instanceUrl(forwarderIdx), contract.DisconnectPath, client.connectionId))
 
 	select {
 	case <-s.mockApp.OnDisconnect(client.connectionId):
@@ -297,13 +298,14 @@ func (s *clusterSupportTestSuite) TestDisconnectViaPeer() {
 
 // TestUnknownConnection: the answers for a connection that no instance has are those of a single gateway.
 func (s *clusterSupportTestSuite) TestUnknownConnection() {
-	s.Equal(http.StatusGone, s.postTo(s.ctx, 0, contract.MessagePath, "unknown"))
-	s.Equal(http.StatusNoContent, s.postTo(s.ctx, 0, contract.DisconnectPath, "unknown"))
+	s.Equal(http.StatusGone, s.postTo(s.ctx, s.instanceUrl(0), contract.MessagePath, "unknown"))
+	s.Equal(http.StatusNoContent, s.postTo(s.ctx, s.instanceUrl(0), contract.DisconnectPath, "unknown"))
 }
 
 // TestPushViaPeerBeforeTheWebSocketIsAccepted: the app may push through any instance as soon as it learns of the
 // connection's id. The push waits at the owner.
 func (s *clusterSupportTestSuite) TestPushViaPeerBeforeTheWebSocketIsAccepted() {
+	const ownerIdx, forwarderIdx = 0, 1
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	connId := wsgw.CreateID(ctx)
@@ -311,11 +313,13 @@ func (s *clusterSupportTestSuite) TestPushViaPeerBeforeTheWebSocketIsAccepted() 
 
 	pushed := make(chan error, 1)
 	s.mockApp.BeforeAccepting(connId, func() {
-		go func() { pushed <- s.mockApp.PushToClientVia(ctx, s.instanceUrl(1), connId, toWsMessage("early")) }()
+		go func() {
+			pushed <- s.mockApp.PushToClientVia(ctx, s.instanceUrl(forwarderIdx), connId, toWsMessage("early"))
+		}()
 		time.Sleep(50 * time.Millisecond) // let the push reach the owner first
 	})
 	msgFromAppChan := make(chan string, 1)
-	client := NewClient(s.instanceAddrs[0], msgFromAppChan)
+	client := NewClient(s.instanceAddrs[ownerIdx], msgFromAppChan)
 	_, err := client.connect(ctx)
 	s.Require().NoError(err)
 	s.mockApp.On(mockapp.MockMethodDisconnected, connId)
