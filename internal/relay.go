@@ -175,7 +175,7 @@ func (r *relay) start(ctx context.Context) {
 			if ctx.Err() != nil {
 				continue // the gateway is stopping: only empty the buffer
 			}
-			r.sendToApp(ctx, r.app.MessageURL(r.connId), &msg)
+			r.relayToApp(ctx, r.app.MessageURL(r.connId), &msg)
 		}
 	})
 }
@@ -213,16 +213,16 @@ func (r *relay) noMoreFrames() {
 // connection has ended.
 func (r *relay) finish(ctx context.Context) {
 	r.drained.Wait()
-	r.sendToApp(ctx, r.app.DisconnectedURL(r.connId), nil)
+	r.relayToApp(ctx, r.app.DisconnectedURL(r.connId), nil)
 
 	r.activeMux.Lock()
 	defer r.activeMux.Unlock()
 	delete(r.active, r)
 }
 
-// sendToApp POSTs body to the app. Only a timeout is retried, as often as the settings and the shared budget allow. Any
+// relayToApp POSTs body to the app. Only a timeout is retried, as often as the settings and the shared budget allow. Any
 // answer ends it, a refusal included, and so does an app that can't be reached.
-func (r *relay) sendToApp(ctx context.Context, url string, body *string) {
+func (r *relay) relayToApp(ctx context.Context, url string, body *string) {
 	logger := r.logger(ctx).With().Str("appUrl", url).Logger()
 	outboundHop := metric.WithAttributes(relayOutboundHop...)
 

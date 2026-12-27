@@ -5,16 +5,16 @@ only, not the gateway.
 
 ## The problem
 
-To send a message, `sendMessage` (`test/e2e/app/internal/httpadapter/api_handlers.go`) starts up to 4 workers. They
+To send a message, `pushMessage` (`test/e2e/app/internal/httpadapter/api_handlers.go`) starts up to 4 workers. They
 all get the same `*dto.E2EMessage` and modify it without any locking:
 
 - `Recipients`: in the worker itself, set to the one recipient being served;
-- `Destination`, `SentAt` and `TraceData`: in `SendMessage` (`test/e2e/app/internal/services/messaging.go`), set
+- `Destination`, `SentAt` and `TraceData`: in `PushMessage` (`test/e2e/app/internal/services/messaging.go`), set
   right before the message is turned into JSON.
 
 One worker can therefore overwrite these fields while another is between setting them and calling `json.Marshal`.
 
-The workers also share `status` and `errs` in `sendMessage`, again without locking.
+The workers also share `status` and `errs` in `pushMessage`, again without locking.
 
 ## What can go wrong
 
@@ -30,7 +30,7 @@ checks only the message's text.
 
 ## Suggested fix
 
-- Give each send its own copy: pass `E2EMessage` by value to `SendMessage` and `sendMessageToUserDevices`, and set
+- Give each send its own copy: pass `E2EMessage` by value to `PushMessage` and `pushMessageToUserDevices`, and set
   the fields on the copy. A shallow copy is enough, because `Recipients` and `TraceData` are replaced, not modified
   in place.
 - Protect `status` and `errs` with a mutex, or collect the workers' results over a channel.

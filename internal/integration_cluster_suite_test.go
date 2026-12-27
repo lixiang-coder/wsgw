@@ -20,7 +20,7 @@ import (
 )
 
 // numClusterInstances is the cluster size used by the cluster integration suite.
-// Three is the smallest size where the relay path is non-trivial: any one client
+// Three is the smallest size where the forwarding path is non-trivial: any one client
 // has at least two non-owner peers to be reached via.
 const numClusterInstances = 3
 

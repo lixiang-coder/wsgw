@@ -26,7 +26,7 @@ import (
 
 // Valkey key layout
 //
-//   wsgw:owner:{connId}          STRING ownerAddr          — fast lookup on relay path
+//   wsgw:owner:{connId}          STRING ownerAddr          — fast lookup when forwarding
 //   wsgw:connections:{ownerAddr} HASH   connId -> ""       — per-owner shard, used by the sweeper
 //   wsgw:heartbeat:{ownerAddr}   STRING ts (TTL)           — owner liveness
 //   wsgw:sweeper:lock            STRING holderAddr (TTL)   — at-most-one sweeper at a time
@@ -66,7 +66,7 @@ const (
 )
 
 var errOwnerNotFound = errors.New("connection owner not found")
-var errRelayFailed = errors.New("failed to relay to connection owner")
+var errForwardFailed = errors.New("failed to forward to connection owner")
 
 // ClusterSupport is the cluster-mode glue. When the configured Valkey URL is empty,
 // NewClusterSupport returns nil and the surrounding code falls back to single-instance
@@ -234,20 +234,20 @@ type peerAnswer struct {
 	retryAfter string
 }
 
-// relayMessage forwards a push to the instance that owns the connection. See forward.
-func (c *ClusterSupport) relayMessage(ctx context.Context, connId contract.ConnectionID, message string) (peerAnswer, error) {
+// forwardPush forwards a push to the instance that owns the connection. See forward.
+func (c *ClusterSupport) forwardPush(ctx context.Context, connId contract.ConnectionID, message string) (peerAnswer, error) {
 	return c.forward(ctx, contract.MessagePath, connId, message)
 }
 
-// relayDisconnect forwards the app's request to close a connection to the instance that owns it. See forward.
-func (c *ClusterSupport) relayDisconnect(ctx context.Context, connId contract.ConnectionID) (peerAnswer, error) {
+// forwardDisconnect forwards the app's request to close a connection to the instance that owns it. See forward.
+func (c *ClusterSupport) forwardDisconnect(ctx context.Context, connId contract.ConnectionID) (peerAnswer, error) {
 	return c.forward(ctx, contract.DisconnectPath, connId, "")
 }
 
 // forward POSTs body to the same endpoint of the instance that owns the connection. The owner's answer is the app's to
 // see, whatever it is: 429 and 503 are how the owner tells the app to slow down. The error is:
 //   - errOwnerNotFound, if Valkey has no owner mapping: the connection doesn't exist;
-//   - errRelayFailed, if the owner is registered, but can't be reached or doesn't answer. The Valkey entry is
+//   - errForwardFailed, if the owner is registered, but can't be reached or doesn't answer. The Valkey entry is
 //     intentionally NOT mutated, since this instance can't tell transient unreachability from death;
 //   - another one, if the owner couldn't be looked up.
 //
@@ -282,15 +282,15 @@ func (c *ClusterSupport) forward(ctx context.Context, path string, connId contra
 	peerUrl := fmt.Sprintf("%s://%s%s/%s", c.httpScheme, ownerAddr, path, connId)
 	req, err := http.NewRequestWithContext(peerCtx, http.MethodPost, peerUrl, strings.NewReader(body))
 	if err != nil {
-		logger.Error().Err(err).Msg("failed to build relay request")
-		return peerAnswer{}, fmt.Errorf("relay request build: %w", err)
+		logger.Error().Err(err).Msg("failed to build the forwarded request")
+		return peerAnswer{}, fmt.Errorf("forwarded request build: %w", err)
 	}
 	monitoring.InjectIntoHeader(peerCtx, req.Header)
 
 	resp, err := c.peerClient.Do(req)
 	if err != nil {
-		logger.Error().Err(err).Str("ownerAddr", ownerAddr).Msg("relay HTTP call failed")
-		return peerAnswer{}, errRelayFailed
+		logger.Error().Err(err).Str("ownerAddr", ownerAddr).Msg("forwarding HTTP call failed")
+		return peerAnswer{}, errForwardFailed
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()

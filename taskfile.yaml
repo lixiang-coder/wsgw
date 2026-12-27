@@ -31,7 +31,7 @@ tasks:
   test-single:
     dotenv: [".test-env"]
     cmds:
-      - go test -v -parallel 1 -timeout 60s ./internal/ -run '^TestSendMessageTestSuite$$'
+      - go test -v -parallel 1 -timeout 60s ./internal/ -run '^TestMessagesTestSuite$$'
   version_data:
     cmds:
       - echo "APPLICATION=WebSocket Gateway" > internal/config/version_data.txt

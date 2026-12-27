@@ -13,7 +13,7 @@ This project uses [Task](https://taskfile.dev/) (`task` CLI) for automation:
 ```bash
 task build        # Build the Linux amd64 executable
 task test-all     # Run all tests: go test -v -parallel 1 -timeout 600s ./internal/... ./pkgs/... ./test/...
-task test-single  # Run a single suite (default: TestSendMessageTestSuite)
+task test-single  # Run a single suite (default: TestMessagesTestSuite)
 task clean        # Clear test cache
 task watch        # Watch and rebuild on file changes (requires fswatch)
 task image        # Build Docker image
@@ -26,7 +26,7 @@ go test -v -parallel 1 -timeout 600s ./internal/ -run '^TestConnectingTestSuite$
 
 Running a specific test within a suite:
 ```bash
-go test -v -parallel 1 -timeout 600s ./internal/ -run '^TestSendMessageTestSuite$' -testify.m '^TestReceiveAMessageFromApp$'
+go test -v -parallel 1 -timeout 600s ./internal/ -run '^TestMessagesTestSuite$' -testify.m '^TestPushAMessageToClient$'
 ```
 
 Tests require a `.test-env` file for environment configuration (see taskfile.yaml for details).
@@ -66,4 +66,4 @@ The unit tests and the integration tests live in `internal/`, the end-to-end tes
 - **Unit tests** are in `package wsgw`.
 - **Integration tests** are in `package wsgw_test`, in the files named `*_integration_test.go`. Their helpers are in `integration_*_test.go`. They use testify suites that spin up a real WSGW server instance alongside a mock backend app (`test/mockapp/`). The unexported names they need are exposed in `internal/export_test.go`.
 
-Tests must run with `-parallel 1` for isolation. Suite names: `TestConnectingTestSuite`, `TestSendMessageTestSuite`, `TestOpenedTooLateTestSuite`.
+Tests must run with `-parallel 1` for isolation. Suite names: `TestConnectingTestSuite`, `TestMessagesTestSuite`, `TestOpenedTooLateTestSuite`, `TestClusterSupportTestSuite`.

@@ -53,10 +53,10 @@ type MockApp interface {
 	Start(ctx context.Context) error
 	GetAppAddress() string
 	Stop(ctx context.Context)
-	SendToClient(ctx context.Context, connId contract.ConnectionID, message MessageJSON) error
-	// SendToClientVia POSTs the message to a specific wsgw base URL. Used by cluster
-	// tests to deliberately target a non-owner instance and exercise the relay path.
-	SendToClientVia(ctx context.Context, baseUrl string, connId contract.ConnectionID, message MessageJSON) error
+	PushToClient(ctx context.Context, connId contract.ConnectionID, message MessageJSON) error
+	// PushToClientVia POSTs the message to a specific wsgw base URL. Used by cluster
+	// tests to deliberately target a non-owner instance and exercise the forwarding between instances.
+	PushToClientVia(ctx context.Context, baseUrl string, connId contract.ConnectionID, message MessageJSON) error
 	On(methodName string, connId contract.ConnectionID, arguments ...any)
 	ExpectConnDisconn(connId contract.ConnectionID)
 	// BeforeAccepting makes the app run hook when it is asked to accept the connection, before it answers.
@@ -220,7 +220,7 @@ func (m *mockApplication) createMockAppRequestHandler() (http.Handler, error) {
 			pushed := make(chan struct{})
 			go func() {
 				close(pushed)
-				if err := m.SendToClient(logger.WithContext(context.Background()), connId, MessageJSON{"message": WelcomeMessage}); err != nil {
+				if err := m.PushToClient(logger.WithContext(context.Background()), connId, MessageJSON{"message": WelcomeMessage}); err != nil {
 					logger.Error().Err(err).Msg("failed to push the welcome message")
 				}
 			}()
@@ -335,11 +335,11 @@ func (m *mockApplication) GetCalls(connId contract.ConnectionID) []mock.Call {
 	return m.connMocks[string(connId)].calls()
 }
 
-func (s *mockApplication) SendToClient(ctx context.Context, connId contract.ConnectionID, message MessageJSON) error {
-	return s.SendToClientVia(ctx, s.getwsgwUrl(), connId, message)
+func (s *mockApplication) PushToClient(ctx context.Context, connId contract.ConnectionID, message MessageJSON) error {
+	return s.PushToClientVia(ctx, s.getwsgwUrl(), connId, message)
 }
 
-func (s *mockApplication) SendToClientVia(ctx context.Context, baseUrl string, connId contract.ConnectionID, message MessageJSON) error {
+func (s *mockApplication) PushToClientVia(ctx context.Context, baseUrl string, connId contract.ConnectionID, message MessageJSON) error {
 	url := fmt.Sprintf("%s%s/%s", baseUrl, contract.MessagePath, connId)
 	req, createReqErr := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(message["message"]))
 	if createReqErr != nil {
@@ -358,7 +358,7 @@ func (s *mockApplication) SendToClientVia(ctx context.Context, baseUrl string, c
 	}()
 
 	if response.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("sending message to client finished with unexpected HTTP status: %v", response.StatusCode)
+		return fmt.Errorf("pushing message to client finished with unexpected HTTP status: %v", response.StatusCode)
 	}
 
 	return nil

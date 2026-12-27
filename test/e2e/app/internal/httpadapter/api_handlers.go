@@ -87,7 +87,7 @@ func (h *APIHandler) messageHandler() func(g *gin.Context) {
 		status := http.StatusNoContent
 		var errs error
 
-		status, errs = h.sendMessage(ctx, &messageIn)
+		status, errs = h.pushMessage(ctx, &messageIn)
 
 		if errs == nil {
 			g.Status(status)
@@ -99,7 +99,7 @@ func (h *APIHandler) messageHandler() func(g *gin.Context) {
 	}
 }
 
-func (h *APIHandler) sendInBulk() func(g *gin.Context) {
+func (h *APIHandler) pushInBulk() func(g *gin.Context) {
 	return func(g *gin.Context) {
 		requestCtx := context.WithoutCancel(g.Request.Context())
 
@@ -132,7 +132,7 @@ func (h *APIHandler) sendInBulk() func(g *gin.Context) {
 		h.metrics.messageRequestCounter.Add(requestCtx, int64(len(allMessages)), metric.WithAttributes(attribute.String("runId", allMessages[0].TestRunId)))
 
 		var errs error
-		var sendErrs error
+		var pushErrs error
 
 		logger.Debug().Int("msgCount", len(allMessages)).Msg("sending messages")
 		for _, messageIn := range allMessages {
@@ -140,8 +140,8 @@ func (h *APIHandler) sendInBulk() func(g *gin.Context) {
 			if len(messageIn.TraceData) > 0 {
 				msgCtx = monitoring.ExtractTraceData(msgCtx, messageIn.TraceData)
 			}
-			status, sendErrs = h.sendMessage(msgCtx, &messageIn)
-			errs = errors.Join(errs, sendErrs)
+			status, pushErrs = h.pushMessage(msgCtx, &messageIn)
+			errs = errors.Join(errs, pushErrs)
 		}
 
 		if errs == nil {
@@ -153,7 +153,7 @@ func (h *APIHandler) sendInBulk() func(g *gin.Context) {
 	}
 }
 
-func (h *APIHandler) sendMessage(ctx context.Context, messageIn *dto.E2EMessage) (int, error) {
+func (h *APIHandler) pushMessage(ctx context.Context, messageIn *dto.E2EMessage) (int, error) {
 	logger := zerolog.Ctx(ctx).With().Str("testRunId", messageIn.TestRunId).Logger()
 
 	//////////////////////////////////////////////////////////////////////
@@ -192,12 +192,12 @@ func (h *APIHandler) sendMessage(ctx context.Context, messageIn *dto.E2EMessage)
 				messageIn.Recipients = []string{userId}
 
 				// Skip error logging, callees did it with enough detail already
-				sendStatus, sendErrors := h.sendMessageToUserDevices(workerCtx, messageIn, userId)
-				if sendStatus != http.StatusNoContent {
-					status = sendStatus
+				pushStatus, pushErrors := h.pushMessageToUserDevices(workerCtx, messageIn, userId)
+				if pushStatus != http.StatusNoContent {
+					status = pushStatus
 				}
-				if sendErrors != nil {
-					errs = errors.Join(errs, sendErrors)
+				if pushErrors != nil {
+					errs = errors.Join(errs, pushErrors)
 				}
 				wgWorkUnits.Done()
 			case <-workerCtx.Done():
@@ -231,7 +231,7 @@ func (h *APIHandler) sendMessage(ctx context.Context, messageIn *dto.E2EMessage)
 	return status, errs
 }
 
-func (h *APIHandler) sendMessageToUserDevices(ctx context.Context, message *dto.E2EMessage, userId string) (int, error) {
+func (h *APIHandler) pushMessageToUserDevices(ctx context.Context, message *dto.E2EMessage, userId string) (int, error) {
 	logger := zerolog.Ctx(ctx).With().Str("userId", userId).Logger()
 
 	status := http.StatusNoContent
@@ -264,7 +264,7 @@ func (h *APIHandler) sendMessageToUserDevices(ctx context.Context, message *dto.
 
 	findDevicesSpan.End()
 
-	errProcessMessage := services.SendMessage(ctx, h.httpClient, h.wsgwUrl, userId, message, wsConnIds, deleteConnId)
+	errProcessMessage := services.PushMessage(ctx, h.httpClient, h.wsgwUrl, userId, message, wsConnIds, deleteConnId)
 
 	if errProcessMessage != nil {
 		var badRequest *app_errors.BadRequest

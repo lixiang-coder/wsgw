@@ -206,7 +206,7 @@ func (s *connectingTestSuite) TestAppMayAnswerWith204() {
 	s.Eventually(func() bool { return len(s.mockApp.GetCalls(connId)) == 3 }, 5*time.Second, 10*time.Millisecond)
 
 	pushed := "pushed_" + string(connId)
-	s.Require().NoError(s.mockApp.SendToClient(ctx, connId, toWsMessage(pushed)))
+	s.Require().NoError(s.mockApp.PushToClient(ctx, connId, toWsMessage(pushed)))
 	s.Equal(pushed, <-msgFromAppChan)
 
 	s.Require().NoError(client.disconnect(ctx))

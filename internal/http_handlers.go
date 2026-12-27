@@ -261,16 +261,16 @@ func pushHandler(ws *wsConnections, maxPushBytes int, clusterSupport *ClusterSup
 		bodyAsString := string(requestBody)
 
 		if clusterSupport != nil && !ws.has(contract.ConnectionID(connectionIdStr)) {
-			span.AddEvent("relaying")
-			answer, errRelay := clusterSupport.relayMessage(requestContext, contract.ConnectionID(connectionIdStr), bodyAsString)
-			if errors.Is(errRelay, errOwnerNotFound) {
+			span.AddEvent("forwarding")
+			answer, errForward := clusterSupport.forwardPush(requestContext, contract.ConnectionID(connectionIdStr), bodyAsString)
+			if errors.Is(errForward, errOwnerNotFound) {
 				logger.Info().Msg("ws connection not found in cluster")
 				ws.countPush(requestContext, "gone")
 				g.AbortWithStatus(http.StatusGone)
 				return
 			}
-			ws.countPush(requestContext, "relayed")
-			answerFromOwner(g, answer, errRelay)
+			ws.countPush(requestContext, "forwarded")
+			answerFromOwner(g, answer, errForward)
 			return
 		}
 
@@ -316,7 +316,7 @@ func pushHandler(ws *wsConnections, maxPushBytes int, clusterSupport *ClusterSup
 // answerFromOwner answers the app's request with what the instance that owns the connection answered to it.
 func answerFromOwner(g *gin.Context, answer peerAnswer, err error) {
 	switch {
-	case errors.Is(err, errRelayFailed):
+	case errors.Is(err, errForwardFailed):
 		// The owner is registered, but unreachable. Only the sweeper may declare it dead: the app can try again, and gets
 		// 410 once the owner's heartbeat has expired, and its connections are reaped.
 		g.AbortWithStatus(http.StatusBadGateway)
@@ -352,7 +352,7 @@ func disconnectHandler(ws *wsConnections, clusterSupport *ClusterSupport) gin.Ha
 		if ws.disconnect(contract.ConnectionID(connectionIdStr)) {
 			logger.Debug().Msg("closing the connection on the app's request")
 		} else if clusterSupport != nil {
-			answer, err := clusterSupport.relayDisconnect(g.Request.Context(), contract.ConnectionID(connectionIdStr))
+			answer, err := clusterSupport.forwardDisconnect(g.Request.Context(), contract.ConnectionID(connectionIdStr))
 			if !errors.Is(err, errOwnerNotFound) {
 				answerFromOwner(g, answer, err)
 				return

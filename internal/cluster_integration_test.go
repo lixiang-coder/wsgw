@@ -36,15 +36,15 @@ func TestClusterSupportTestSuite(t *testing.T) {
 	)
 }
 
-// TestSendAMessageToApp: a client connected to one instance can send a message that
+// TestRelayAMessageToApp: a client connected to one instance can send a message that
 // reaches the backend. Each instance's connection-handling path is the local one
-// (cluster relay isn't on this leg), but spreading clients across instances proves
+// (no forwarding between instances on this leg), but spreading clients across instances proves
 // every instance can independently host owners.
-func (s *clusterSupportTestSuite) TestSendAMessageToApp() {
+func (s *clusterSupportTestSuite) TestRelayAMessageToApp() {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
 
-	logger := zerolog.Ctx(ctx).With().Str("testCase", "TestSendAMessageToApp").Logger()
+	logger := zerolog.Ctx(ctx).With().Str("testCase", "TestRelayAMessageToApp").Logger()
 
 	s.connIdGenerator = func() contract.ConnectionID {
 		return wsgw.CreateID(ctx)
@@ -88,21 +88,21 @@ func (s *clusterSupportTestSuite) TestSendAMessageToApp() {
 	wg.Wait()
 }
 
-// TestRelayAMessageFromApp: this is the test that actually exercises cluster mode.
+// TestForwardAPush: this is the test that actually exercises cluster mode.
 // Each client connects to one instance (the owner) but the backend POSTs the message
-// to a *different* instance, forcing it to look up the owner in Valkey and HTTP-relay.
-func (s *clusterSupportTestSuite) TestRelayAMessageFromApp() {
+// to a *different* instance, forcing it to look up the owner in Valkey and forward it there.
+func (s *clusterSupportTestSuite) TestForwardAPush() {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
 
-	logger := zerolog.Ctx(ctx).With().Str("testCase", "TestRelayAMessageFromApp").Logger()
+	logger := zerolog.Ctx(ctx).With().Str("testCase", "TestForwardAPush").Logger()
 
 	s.connIdGenerator = func() contract.ConnectionID {
 		return wsgw.CreateID(ctx)
 	}
 
 	wg := sync.WaitGroup{}
-	var relayed atomic.Int64
+	var forwarded atomic.Int64
 	for index := 0; index < nrClients; index++ {
 		index := index
 		wg.Add(1)
@@ -118,15 +118,15 @@ func (s *clusterSupportTestSuite) TestRelayAMessageFromApp() {
 			s.NoError(err)
 
 			connId := client.connectionId
-			msgToReceive := "message_" + xid.New().String()
+			msgToPush := "message_" + xid.New().String()
 
 			s.mockApp.On(mockapp.MockMethodDisconnected, connId)
 			s.Len(s.mockApp.GetCalls(connId), 0)
 
-			s.NoError(s.mockApp.SendToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msgToReceive)))
-			relayed.Add(1)
+			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msgToPush)))
+			forwarded.Add(1)
 
-			s.Equal(msgToReceive, <-msgFromAppChan)
+			s.Equal(msgToPush, <-msgFromAppChan)
 
 			_ = client.disconnect(ctx)
 			<-s.mockApp.OnDisconnect(connId)
@@ -136,7 +136,7 @@ func (s *clusterSupportTestSuite) TestRelayAMessageFromApp() {
 		}()
 	}
 	wg.Wait()
-	logger.Info().Int64("relayed", relayed.Load()).Msg("relay test finished")
+	logger.Info().Int64("forwarded", forwarded.Load()).Msg("forwarding test finished")
 }
 
 // TestOwnerKeyRemovedAfterDisconnect: closes the loop on cleanup. The owner key in
@@ -175,10 +175,10 @@ func (s *clusterSupportTestSuite) TestOwnerKeyRemovedAfterDisconnect() {
 	s.Failf("owner key not cleaned up", "key %s still present", ownerKey)
 }
 
-// TestRelaySendReceiveMixed combines relayed pushes with client→backend sends, with
+// TestForwardAndRelayMixed combines forwarded pushes with client→backend relays, with
 // many clients in parallel. Each client owner is on instance A, sender for that
 // client's pushes is on instance B; the client→backend leg stays local on A.
-func (s *clusterSupportTestSuite) TestRelaySendReceiveMixed() {
+func (s *clusterSupportTestSuite) TestForwardAndRelayMixed() {
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
 
@@ -199,14 +199,14 @@ func (s *clusterSupportTestSuite) TestRelaySendReceiveMixed() {
 			start := time.Now()
 			ownerIdx := run % numClusterInstances
 			senderIdx := s.pickPeer(ownerIdx, run/numClusterInstances)
-			s.runRelaySendReceive(ctx, logger, ownerIdx, senderIdx, nrMessagesPerDirection)
+			s.runForwardAndRelay(ctx, logger, ownerIdx, senderIdx, nrMessagesPerDirection)
 			logger.Info().Int("run", run).Dur("timeTaken", time.Since(start)).Msg("run finished")
 		}()
 	}
 	wg.Wait()
 }
 
-func (s *clusterSupportTestSuite) runRelaySendReceive(ctx context.Context, logger zerolog.Logger, ownerIdx, senderIdx, nrOneWayMessages int) {
+func (s *clusterSupportTestSuite) runForwardAndRelay(ctx context.Context, logger zerolog.Logger, ownerIdx, senderIdx, nrOneWayMessages int) {
 	msgFromAppChan := make(chan string, nrOneWayMessages)
 
 	client := NewClient(s.wsgwServerNames[ownerIdx], msgFromAppChan)
@@ -217,21 +217,21 @@ func (s *clusterSupportTestSuite) runRelaySendReceive(ctx context.Context, logge
 	s.mockApp.On(mockapp.MockMethodDisconnected, connId)
 	s.Len(s.mockApp.GetCalls(connId), 0)
 
-	msgsToSend := generateMessages(nrOneWayMessages)
-	msgsToReceive := generateMessages(nrOneWayMessages)
+	msgsToRelay := generateMessages(nrOneWayMessages)
+	msgsToPush := generateMessages(nrOneWayMessages)
 
 	wg := sync.WaitGroup{}
 	wg.Add(3 * nrOneWayMessages)
 
 	go func() {
-		for msg := range msgsToReceive {
-			s.NoError(s.mockApp.SendToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msg)))
+		for msg := range msgsToPush {
+			s.NoError(s.mockApp.PushToClientVia(ctx, s.instanceUrl(senderIdx), connId, toWsMessage(msg)))
 			wg.Done()
 		}
 	}()
 
 	go func() {
-		for msg := range msgsToSend {
+		for msg := range msgsToRelay {
 			jsonMsg := toWsMessage(msg)
 			s.mockApp.On(mockapp.MockMethodMessageReceived, connId, jsonMsg)
 			s.NoError(client.writeMessage(ctx, jsonMsg))
@@ -239,11 +239,11 @@ func (s *clusterSupportTestSuite) runRelaySendReceive(ctx context.Context, logge
 		}
 	}()
 
-	msgsReceived := map[string]struct{}{}
+	msgsPushed := map[string]struct{}{}
 	go func() {
 		for {
 			msg := <-msgFromAppChan
-			msgsReceived[msg] = struct{}{}
+			msgsPushed[msg] = struct{}{}
 			wg.Done()
 		}
 	}()
@@ -253,9 +253,9 @@ func (s *clusterSupportTestSuite) runRelaySendReceive(ctx context.Context, logge
 	_ = client.disconnect(ctx)
 	<-s.mockApp.OnDisconnect(connId)
 
-	s.Equal(msgsToReceive, msgsReceived)
+	s.Equal(msgsToPush, msgsPushed)
 
-	msgsSent := map[string]struct{}{}
+	msgsRelayed := map[string]struct{}{}
 	calls := s.mockApp.GetCalls(connId)
 	for _, call := range calls {
 		if call.Method == mockapp.MockMethodMessageReceived {
@@ -263,10 +263,10 @@ func (s *clusterSupportTestSuite) runRelaySendReceive(ctx context.Context, logge
 			if !ok {
 				panic(fmt.Sprintf("%v (%T) is not a MessageJSON", call.Arguments[0], call.Arguments[0]))
 			}
-			msgsSent[msg["message"]] = struct{}{}
+			msgsRelayed[msg["message"]] = struct{}{}
 		}
 	}
-	s.Equal(msgsToSend, msgsSent)
+	s.Equal(msgsToRelay, msgsRelayed)
 }
 
 // postTo POSTs to an instance's path, as the app would, and returns the status of the answer.
@@ -315,7 +315,7 @@ func (s *clusterSupportTestSuite) TestPushViaPeerBeforeTheWebSocketIsAccepted() 
 
 	pushed := make(chan error, 1)
 	s.mockApp.BeforeAccepting(connId, func() {
-		go func() { pushed <- s.mockApp.SendToClientVia(ctx, s.instanceUrl(1), connId, toWsMessage("early")) }()
+		go func() { pushed <- s.mockApp.PushToClientVia(ctx, s.instanceUrl(1), connId, toWsMessage("early")) }()
 		time.Sleep(50 * time.Millisecond) // let the push reach the owner first
 	})
 	msgFromAppChan := make(chan string, 1)

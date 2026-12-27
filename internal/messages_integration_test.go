@@ -21,22 +21,22 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
-type sendMessageTestSuite struct {
+type messagesTestSuite struct {
 	*baseTestSuite
 }
 
-func TestSendMessageTestSuite(t *testing.T) {
-	logger := logging.Get().Level(zerolog.DebugLevel).With().Str("unit", "TestSendMessageTestSuite").Logger()
+func TestMessagesTestSuite(t *testing.T) {
+	logger := logging.Get().Level(zerolog.DebugLevel).With().Str("unit", "TestMessagesTestSuite").Logger()
 	ctx := logger.WithContext(context.Background())
 	suite.Run(
 		t,
-		&sendMessageTestSuite{
+		&messagesTestSuite{
 			baseTestSuite: NewBaseTestSuite(ctx),
 		},
 	)
 }
 
-func (s *sendMessageTestSuite) TestSendAMessageToApp() {
+func (s *messagesTestSuite) TestRelayAMessageToApp() {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
 
@@ -74,7 +74,7 @@ func (s *sendMessageTestSuite) TestSendAMessageToApp() {
 	s.Equal(mockapp.MockMethodDisconnected, call.Method)
 }
 
-func (s *sendMessageTestSuite) TestReceiveAMessageFromApp() {
+func (s *messagesTestSuite) TestPushAMessageToClient() {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
 
@@ -89,17 +89,17 @@ func (s *sendMessageTestSuite) TestReceiveAMessageFromApp() {
 	s.NoError(err)
 
 	connId := client.connectionId
-	msgToReceive := "message_" + xid.New().String()
+	msgToPush := "message_" + xid.New().String()
 
 	s.mockApp.On(mockapp.MockMethodDisconnected, connId)
 
 	s.Len(s.mockApp.GetCalls(connId), 0)
 
-	err = s.mockApp.SendToClient(ctx, connId, toWsMessage(msgToReceive))
+	err = s.mockApp.PushToClient(ctx, connId, toWsMessage(msgToPush))
 	s.NoError(err)
 
 	msgFromApp := <-msgFromAppChan
-	s.Equal(msgToReceive, msgFromApp)
+	s.Equal(msgToPush, msgFromApp)
 
 	_ = client.disconnect(ctx)
 	<-s.mockApp.OnDisconnect(connId)
@@ -111,7 +111,7 @@ func (s *sendMessageTestSuite) TestReceiveAMessageFromApp() {
 	s.Equal(mockapp.MockMethodDisconnected, call.Method)
 }
 
-func (s *sendMessageTestSuite) testSendReceiveMessagesFromApp(ctx context.Context, logger zerolog.Logger, nrOneWayMessages int) {
+func (s *messagesTestSuite) testRelayAndPushMessages(ctx context.Context, logger zerolog.Logger, nrOneWayMessages int) {
 	msgFromAppChan := make(chan string, nrOneWayMessages)
 
 	client := NewClient(s.wsgwServerName, msgFromAppChan)
@@ -124,29 +124,29 @@ func (s *sendMessageTestSuite) testSendReceiveMessagesFromApp(ctx context.Contex
 
 	s.Len(s.mockApp.GetCalls(connId), 0)
 
-	msgsToSend := generateMessages(nrOneWayMessages)
-	msgsToReceive := generateMessages(nrOneWayMessages)
+	msgsToRelay := generateMessages(nrOneWayMessages)
+	msgsToPush := generateMessages(nrOneWayMessages)
 
 	wg := sync.WaitGroup{}
 	wg.Add(3 * nrOneWayMessages)
 
-	sendReceiveStart := time.Now()
+	relayAndPushStart := time.Now()
 	go func() {
 		start := time.Now()
 
-		for msg := range msgsToReceive {
-			sendErr := s.mockApp.SendToClient(ctx, connId, toWsMessage(msg))
+		for msg := range msgsToPush {
+			pushErr := s.mockApp.PushToClient(ctx, connId, toWsMessage(msg))
 			wg.Done()
-			s.NoError(sendErr)
+			s.NoError(pushErr)
 		}
 
-		logger.Debug().Dur("timeTaken", time.Since(start)).Msg("sending to client")
+		logger.Debug().Dur("timeTaken", time.Since(start)).Msg("pushing to client")
 	}()
 
 	go func() {
 		start := time.Now()
 
-		for msg := range msgsToSend {
+		for msg := range msgsToRelay {
 			jsonMsg := toWsMessage(msg)
 			s.mockApp.On(mockapp.MockMethodMessageReceived, connId, jsonMsg)
 			writeErr := client.writeMessage(ctx, jsonMsg)
@@ -154,35 +154,35 @@ func (s *sendMessageTestSuite) testSendReceiveMessagesFromApp(ctx context.Contex
 			s.NoError(writeErr)
 		}
 
-		logger.Debug().Dur("timeTaken", time.Since(start)).Msg("sending to app")
+		logger.Debug().Dur("timeTaken", time.Since(start)).Msg("relaying to app")
 	}()
 
-	msgsReceived := map[string]struct{}{}
+	msgsPushed := map[string]struct{}{}
 	go func() {
 		start := time.Now()
 
 		for {
 			msgFromApp := <-msgFromAppChan
 			logger.Debug().Str("msgFromApp", msgFromApp).Msg("client channels message it received")
-			msgsReceived[msgFromApp] = struct{}{}
+			msgsPushed[msgFromApp] = struct{}{}
 			wg.Done()
 			logger.Debug().Dur("timeTaken", time.Since(start)).Msg("receiving from app")
 		}
 	}()
 
 	wg.Wait()
-	sendReceiveDuration := time.Since(sendReceiveStart)
+	relayAndPushDuration := time.Since(relayAndPushStart)
 
-	logger.Info().Dur("timeTaken", sendReceiveDuration).Msg("sending-receiving")
+	logger.Info().Dur("timeTaken", relayAndPushDuration).Msg("relaying and pushing")
 
 	_ = client.disconnect(ctx)
 	<-s.mockApp.OnDisconnect(connId)
 
-	s.Equal(msgsToReceive, msgsReceived)
+	s.Equal(msgsToPush, msgsPushed)
 
 	s.Len(s.mockApp.GetCalls(connId), nrOneWayMessages+1)
 
-	msgsSent := map[string]struct{}{}
+	msgsRelayed := map[string]struct{}{}
 	for index := 0; index < nrOneWayMessages+1; index++ {
 		call := s.getCall(connId, index)
 		if call.Method == mockapp.MockMethodMessageReceived {
@@ -191,14 +191,14 @@ func (s *sendMessageTestSuite) testSendReceiveMessagesFromApp(ctx context.Contex
 			if !ok {
 				panic(fmt.Sprintf("%v (%T) is not a map[string]string", messageArg, messageArg))
 			}
-			msgsSent[msg["message"]] = struct{}{}
+			msgsRelayed[msg["message"]] = struct{}{}
 		}
 	}
 
-	s.Equal(msgsToSend, msgsSent)
+	s.Equal(msgsToRelay, msgsRelayed)
 }
 
-func (s *sendMessageTestSuite) TestSendReceiveMessagesFromAppSingleClientOneOff() {
+func (s *messagesTestSuite) TestRelayAndPushMessagesSingleClientOneOff() {
 	logger := zerolog.Ctx(s.ctx).With().Logger()
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
@@ -209,10 +209,10 @@ func (s *sendMessageTestSuite) TestSendReceiveMessagesFromAppSingleClientOneOff(
 
 	nrOneWayMessages := 50
 
-	s.testSendReceiveMessagesFromApp(ctx, logger, nrOneWayMessages)
+	s.testRelayAndPushMessages(ctx, logger, nrOneWayMessages)
 }
 
-func (s *sendMessageTestSuite) TestSendReceiveMessagesFromAppSingleClientInParallel() {
+func (s *messagesTestSuite) TestRelayAndPushMessagesSingleClientInParallel() {
 	logger := zerolog.Ctx(s.ctx).With().Logger()
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
@@ -230,7 +230,7 @@ func (s *sendMessageTestSuite) TestSendReceiveMessagesFromAppSingleClientInParal
 		wg.Go(
 			func() {
 				start := time.Now()
-				s.testSendReceiveMessagesFromApp(ctx, logger, nrOneWayMessages)
+				s.testRelayAndPushMessages(ctx, logger, nrOneWayMessages)
 				logger.Info().Int("taskId", task).Dur("timeTaken", time.Since(start)).Msg("run time")
 			},
 		)
@@ -248,7 +248,7 @@ func generateMessages(nr int) map[string]struct{} {
 }
 
 // A push of WSGW_MAX_PUSH_BYTES is delivered whole, whether the app announces its length or sends it in chunks.
-func (s *sendMessageTestSuite) TestPushAtTheSizeLimit() {
+func (s *messagesTestSuite) TestPushAtTheSizeLimit() {
 	for _, lengthAnnounced := range []bool{true, false} {
 		s.Run(fmt.Sprintf("lengthAnnounced=%v", lengthAnnounced), func() {
 			ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
@@ -279,7 +279,7 @@ func (s *sendMessageTestSuite) TestPushAtTheSizeLimit() {
 
 // A push one byte above WSGW_MAX_PUSH_BYTES is refused with 413, whether the app announces its length or sends it in
 // chunks.
-func (s *sendMessageTestSuite) TestPushAboveTheSizeLimit() {
+func (s *messagesTestSuite) TestPushAboveTheSizeLimit() {
 	for _, lengthAnnounced := range []bool{true, false} {
 		s.Run(fmt.Sprintf("lengthAnnounced=%v", lengthAnnounced), func() {
 			ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
@@ -315,7 +315,7 @@ func pushBody(message string, lengthAnnounced bool) io.Reader {
 
 // A push for a connection that the app has heard of, but whose WebSocket isn't accepted yet, waits for it and is
 // delivered.
-func (s *sendMessageTestSuite) TestPushBeforeTheWebSocketIsAccepted() {
+func (s *messagesTestSuite) TestPushBeforeTheWebSocketIsAccepted() {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 	defer cancel()
 
