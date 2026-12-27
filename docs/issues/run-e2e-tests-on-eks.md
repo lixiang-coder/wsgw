@@ -130,10 +130,28 @@ each round, as Java was warmed up at 64 users):
   reached 25,000 in its last two runs at 256 users, and may not have been fully warm.
 - **Java at 512 users was cut off by its driver, not by the gateway.** Java's driver gives up when sending the messages takes more
   than 5 s (`SEND_MESSAGE_CHUNK_TIMEOUT` in `TestRun.java`), and the app only answers when all are pushed. Go's driver waits
-  90 s. All four runs ended after 5 s, with about half of the messages delivered. Both drivers need the same limit before this
-  is repeated.
+  90 s. All four runs ended after 5 s, with about half of the messages delivered. Fixed since: both wait 90 s.
 - **Run length**: 256 users give 1.6-2 s of pushing, 512 about 7 s in Go.
-- Step 4, Java's warm-up, is still to do.
+
+Step 4, Java's warm-up, 20 runs at 512 users. All messages arrived, without errors:
+
+| Runs | Pushes/s, average | Gateway's CPU per push |
+|---|---|---|
+| 1 | 13,540 | 159 µs |
+| 2-4 | 20,483 | 98 µs |
+| 5-8 | 21,043 | 95 µs |
+| 9-12 | 21,387 | 94 µs |
+| 13-16 | 21,550 | 93 µs |
+| 17-20 | 21,812 | 90 µs |
+
+- **At 512 users, Java is mostly warm after its first run**, and gains about 4% from runs 5-8 to runs 17-20. Leaving out the first
+  four runs is enough.
+- **The gateway's node was at 99-100%, the driver's at about 23%.** The app's nodes were only recorded in the first run, because
+  the connections to all three app pods broke off at the same moment. The pods didn't restart; probably AWS had replaced
+  an API server. `round.sh` now reconnects.
+
+**Settings for the real series**: 512 users first, so that Java warms up on the larger runs, then 256. Eight Java runs at 512
+users, of which the first four don't count.
 
 **Then the real series**, as a Job:
 

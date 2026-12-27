@@ -55,16 +55,26 @@ save_settings() {
 }
 
 # start_sampler <pod or deployment/name> <file>
+# If the connection to the pod breaks, it reconnects: on EKS, that happens when an API server goes away. The counters go on in
+# the pod, so only the samples of the time in between are missing.
 start_sampler() {
-  kube "$version" exec -i "$1" -- sh -s "$interval" \
-    < "$here/pod-sampler.sh" > "$out/$2" 2>> "$out/stderr.txt" &
+  : > "$out/$2"
+  while :; do
+    kube "$version" exec -i "$1" -- sh -s "$interval" \
+      < "$here/pod-sampler.sh" >> "$out/$2" 2>> "$out/stderr.txt" || true
+    echo "$(date +%T) $2: the connection broke, reconnecting" | tee -a "$out/stderr.txt" >&2
+    # Half a line can be left at the end
+    [ -z "$(tail -c 1 "$out/$2")" ] || sed -i '$d' "$out/$2"
+    stop_sampler "$1" "$2"
+    sleep 1
+  done &
   background+=($!)
 }
 
-# Leaving the pod doesn't stop the sampler: it has to be killed there
+# Leaving the pod doesn't stop the sampler: it has to be killed there. After a reconnection, the last one is the one that runs
 stop_sampler() {
   local pid
-  pid=$(awk '$1 == "pid" { print $2; exit }' "$out/$2")
+  pid=$(awk '$1 == "pid" { pid = $2 } END { print pid }' "$out/$2")
   [ -z "$pid" ] || kube "$version" exec "$1" -- sh -c "kill $pid" 2>/dev/null || true
 }
 
@@ -80,13 +90,14 @@ background=()
 stop_recording() {
   trap - EXIT
   local i
+  # First, so that they don't reconnect
+  kill "${background[@]}" 2>/dev/null || true
   for i in "${!app_pods[@]}"; do
     [ -e "$out/sockets-app-$i.txt" ] || continue
     stop_sampler "${app_pods[$i]}" "sockets-app-$i.txt"
   done
   stop_sampler deployment/wsgw sockets-gateway.txt
   stop_sampler "deployment/$driver" sockets-client.txt
-  kill "${background[@]}" 2>/dev/null || true
   close_services
   wait 2>/dev/null || true
 }

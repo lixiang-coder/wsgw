@@ -108,6 +108,63 @@ exactly what the image contains.
 
 `changed-go.sh` is a part of these. Each script's settings are in the comment at its top.
 
+## The columns of the summary
+
+[summary.py](rounds/summary.py) calculates all of them, in `summarize()`. Their values have three sources:
+
+| Source | Collected by | In the round's directory |
+|---|---|---|
+| **The runs' start, end and answer** | The loop at the end of [round.sh](rounds/round.sh) | `runs.txt` |
+| **The driver's metrics**, through Prometheus | The driver. Go: [client.go](../driver/internal/client.go), [delivery_times.go](../driver/internal/delivery_times.go), [monitoring.go](../driver/internal/monitoring.go). Java: `Receiver`, `DeliveryTimes`, `TestRun`, `Monitoring`. Queried by `driver_metrics()` in `summary.py` | `deliveries.json` |
+| **Samples from the pods**, every 0.25 s on EKS and every second on minikube | [pod-sampler.sh](rounds/pod-sampler.sh), which `start_sampler()` in `round.sh` starts in every app pod, the gateway's and the driver's | `sockets-app-<n>.txt`, `sockets-gateway.txt`, `sockets-client.txt` |
+
+`app`, `gw` and `cl` in a name mean the app, the gateway and the driver (the client).
+
+**The run and its deliveries**
+
+| Column | Meaning | Source |
+|---|---|---|
+| `started`, `took s` | Start of the run, and seconds until the driver answered | `runs.txt` |
+| `pushes` | Messages that arrived at the clients | `ws_e2e_test_delivery_duration_ms_count` |
+| `drain s` | Seconds from the first to the last of them | `ws_e2e_test_run_first_delivery_timestamp_seconds`, `..._last_...` |
+| `pushes/s` | `pushes` / `drain s` | |
+| `still` | Share of `drain s` in gaps of 10 ms or more without a message | `ws_e2e_test_run_stalled_seconds` |
+| `missed` | Messages that should have arrived, but didn't. `?` if Prometheus doesn't know | `ws_e2e_test_client_msg_recipient_counter_total` - `pushes` |
+| `errors` | Error lines in the logs of the gateway, the app and the driver, until the next run starts | `save_errors()` in [cluster.sh](rounds/cluster.sh), `errors-<pod>.txt` |
+| `answer` | The driver's answer: the run's id and the HTTP status | `runs.txt` |
+
+**CPU and memory of the containers**: only the container itself, and our sampler, which runs in it. From just before the start of
+the run until 5 s after its end, or after the last message if that is later. So connecting and closing are included.
+
+| Column | Unit | Meaning | Source, in the container |
+|---|---|---|---|
+| `CPU app`, `CPU gw`, `CPU cl` | **CPU seconds** | How much work the run was: 1.8 is one vCPU busy for 1.8 s, or two for 0.9 s. The app's instances together | `usage_usec` in `/sys/fs/cgroup/cpu.stat` |
+| `µs/push` | CPU microseconds | (`CPU app` + `CPU gw`) / `pushes` | |
+| `MB app`, `MB gw` | MB | The highest memory without the page cache. The app's instances together | `anon` in `/sys/fs/cgroup/memory.stat` |
+
+**CPU of the nodes**: everything on the node, also the kernel, the container runtime and Kubernetes' own pods. The source is the `cpu` line
+of `/proc/stat`, which shows the whole node even inside a container. Busy is all but `idle` and `iowait`. On minikube, all the
+nodes are the same machine.
+
+| Column | Unit | Meaning | In `summary.py` |
+|---|---|---|---|
+| `node gw`, `node app`, `node cl` | **% of the node's CPU** | How full the node was, on average from the first message to the last. For the app, the busiest of its nodes. These show which node was the limit | `node_busy_between()` |
+| `node` | % of the node's CPU | The highest value between any two samples on the gateway's node, over the same time as the containers' CPU | `summarize()` |
+| `node µs/push` | CPU microseconds | What the gateway's node used from the first message to the last, without what it uses when idle, / `pushes` | `node_cpu()` |
+
+**Sockets**, in the network of the pod:
+
+| Column | Meaning | Source, in the pod |
+|---|---|---|
+| `TW app`, `TW gw` | The most sockets in `TIME_WAIT`, in the busiest pod | `tw` in `/proc/net/sockstat` |
+| `opened`, `failed` | Connections the app's pods opened, and attempts that failed | `ActiveOpens`, `AttemptFails` in `/proc/net/snmp` |
+| `retries` | Connection attempts that the app's pods had to repeat | `TCPSynRetrans` in `/proc/net/netstat` |
+| `overfl` | Connections that the gateway had no room for in its listen queue | `ListenOverflows` in `/proc/net/netstat` |
+
+**With `--averages`**, there is one line per round. `runs` is how many warm runs it covers, and `range` the slowest and the fastest of
+their `pushes/s`. `errors` and `missed` are the sums over all runs, warm or not. The other columns are the averages over the warm ones. See
+`print_averages()`.
+
 ## How the numbers come about
 
 - **Pushes per second**: the messages that arrived at the clients, divided by the time from the first to the last. The driver
@@ -117,6 +174,8 @@ exactly what the image contains.
   answered. `summary.py` still reads those recordings.
 - **Errors**: from the logs of the gateway, the app and the driver, fetched after the round.
 - **Pause between runs** (`GAP`): longer than the 60 s after which Go closes idle connections.
+- **Lost connections**: if the connection to a pod breaks, `round.sh` reports it and samples again a second or two later. The
+  counters go on in the pod, so the CPU time stays right.
 - **Clocks**: the deliveries have the time of the driver's node, and the CPU samples that of the node they are taken on. On EKS,
   those clocks have to agree to well within a second. The start of a run has the time of the machine the scripts run on.
 - **Keeping them**: `round.sh` saves these metrics in the round's directory (`deliveries.json`), because Prometheus is gone together with the EKS cluster.
