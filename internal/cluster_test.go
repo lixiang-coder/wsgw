@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"wsgw/internal/appclient"
 	"wsgw/internal/config"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,4 +135,119 @@ func TestSweeperReapsThePreviousRun(t *testing.T) {
 	require.Equal(t, []string{"POST /ws/disconnected/c1"}, notified)
 	require.False(t, store.Exists(keyOwner+"c1"))
 	require.True(t, store.Exists(keyOwner+"c2"))
+}
+
+// requireRegistered checks that exactly these connections are registered for the instance.
+func requireRegistered(t *testing.T, cluster *ClusterSupport, store *miniredis.Miniredis, connIds ...string) {
+	t.Helper()
+	var persisted []string
+	if store.Exists(keyConnsByOwner + cluster.myId) {
+		var err error
+		persisted, err = store.HKeys(keyConnsByOwner + cluster.myId)
+		require.NoError(t, err)
+	}
+	require.ElementsMatch(t, connIds, persisted)
+
+	var owned []string
+	for _, key := range store.Keys() {
+		if connId, ok := strings.CutPrefix(key, keyOwner); ok {
+			owner, err := store.Get(key)
+			require.NoError(t, err)
+			if owner == cluster.myId {
+				owned = append(owned, connId)
+			}
+		}
+	}
+	require.ElementsMatch(t, connIds, owned)
+}
+
+func TestReconcileRemovesWhatAFailedDeregistrationLeft(t *testing.T) {
+	ctx := context.Background()
+	cluster, store := newTestCluster(t, nil)
+	require.NoError(t, cluster.registerConnection(ctx, "c1"))
+	require.NoError(t, cluster.registerConnection(ctx, "c2"))
+	store.SetError("down")
+	require.Error(t, cluster.deregisterConnection(ctx, "c1"))
+	require.Error(t, cluster.reconcile(ctx))
+	store.SetError("")
+	requireRegistered(t, cluster, store, "c1", "c2")
+
+	require.NoError(t, cluster.reconcile(ctx))
+
+	requireRegistered(t, cluster, store, "c2")
+}
+
+func TestReconcileMakesUpForAFailedRegistration(t *testing.T) {
+	ctx := context.Background()
+	cluster, store := newTestCluster(t, nil)
+	store.SetError("down")
+	require.Error(t, cluster.registerConnection(ctx, "c1"))
+	store.SetError("")
+
+	require.NoError(t, cluster.reconcile(ctx))
+
+	requireRegistered(t, cluster, store, "c1")
+}
+
+// The heartbeat has to be back, too: otherwise, a sweeper would reap the connections.
+func TestReconcileAfterValkeyLostItsData(t *testing.T) {
+	ctx := context.Background()
+	cluster, store := newTestCluster(t, nil)
+	var connIds []string
+	for i := range 2*reconcileBatchSize + 1 {
+		connId := fmt.Sprintf("c%d", i)
+		connIds = append(connIds, connId)
+		require.NoError(t, cluster.registerConnection(ctx, contract.ConnectionID(connId)))
+	}
+	store.FlushAll()
+
+	require.NoError(t, cluster.reconcile(ctx))
+
+	requireRegistered(t, cluster, store, connIds...)
+	require.True(t, store.Exists(keyHeartbeat+cluster.myId))
+}
+
+func TestReconcileRestoresAMissingOwnerKey(t *testing.T) {
+	ctx := context.Background()
+	cluster, store := newTestCluster(t, nil)
+	require.NoError(t, cluster.registerConnection(ctx, "c1"))
+	require.NoError(t, cluster.registerConnection(ctx, "c2"))
+	store.Del(keyOwner + "c1")
+
+	require.NoError(t, cluster.reconcile(ctx))
+
+	requireRegistered(t, cluster, store, "c1", "c2")
+}
+
+// While the entries are being reconciled, some connections come and go, and others stay. Only the latter end up registered.
+func TestReconcileWhileConnectionsComeAndGo(t *testing.T) {
+	ctx := context.Background()
+	cluster, store := newTestCluster(t, nil)
+	var workers sync.WaitGroup
+	var staying []string
+	for worker := range 8 {
+		stays := fmt.Sprintf("stays-%d", worker)
+		staying = append(staying, stays)
+		workers.Go(func() {
+			assert.NoError(t, cluster.registerConnection(ctx, contract.ConnectionID(stays)))
+			for i := range 50 {
+				goes := contract.ConnectionID(fmt.Sprintf("goes-%d-%d", worker, i))
+				assert.NoError(t, cluster.registerConnection(ctx, goes))
+				assert.NoError(t, cluster.deregisterConnection(ctx, goes))
+			}
+		})
+	}
+	working, workersDone := context.WithCancel(ctx)
+	go func() {
+		workers.Wait()
+		workersDone()
+	}()
+	for working.Err() == nil {
+		store.FlushAll()
+		require.NoError(t, cluster.reconcile(ctx))
+	}
+
+	require.NoError(t, cluster.reconcile(ctx))
+
+	requireRegistered(t, cluster, store, staying...)
 }

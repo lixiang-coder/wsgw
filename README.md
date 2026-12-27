@@ -236,6 +236,7 @@ With `WSGW_VALKEY_URL` set, several wsgw instances can serve one backend, and th
 - Each instance records in Valkey which connections it has. An instance that gets a `POST /message/{id}` or `POST /disconnect/{id}` for another one's connection forwards it there, and passes on the answer.
 - `502` can then also mean that the instance with the connection couldn't be reached. `500` can mean that Valkey couldn't.
 - Each instance renews a heartbeat in Valkey. When one dies, another notices within about 25 seconds, and sends `POST /ws/disconnected/{id}` for each connection lost. These calls don't carry the headers of the client's connect request, such as `Authorization`: a backend that insists on them won't take the notification.
+- Each instance checks its records in Valkey every 10 seconds, and corrects them if necessary. If Valkey loses its data, a call through another instance can get `410` for a live connection until then.
 - Settings and limits apply per instance.
 
 ## Reference implementations

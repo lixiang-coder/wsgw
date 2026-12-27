@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,12 +30,12 @@ import (
 // Valkey key layout
 //
 //   wsgw:owner:{connId}          STRING ownerId            — fast lookup when forwarding
-//   wsgw:connections:{ownerId}   HASH   connId -> ""       — per-owner shard, used by the sweeper
+//   wsgw:connections:{ownerId}   HASH   connId -> ""       — the owner's connections, used by the sweeper
 //   wsgw:heartbeat:{ownerId}     STRING ts (TTL)           — owner liveness
 //   wsgw:sweeper:lock            STRING holder's ownerId (TTL) — at-most-one sweeper at a time
 //
-// The owner-string and the per-owner shard are written together via MULTI/EXEC on
-// register/deregister. The shard exists so that the sweeper can answer "what does this
+// The owner-string and the entry among the owner's connections are written together via MULTI/EXEC on
+// register/deregister. The latter exists so that the sweeper can answer "what does this
 // dead owner own?" without scanning every connection record.
 //
 // ownerId is "host:port/startupId". "host:port" is the address peers use to reach the
@@ -59,6 +61,10 @@ const (
 	heartbeatTTL      = 15 * time.Second
 	sweepInterval     = 10 * time.Second
 	sweepLockTTL      = 30 * time.Second
+	// reconcileInterval bounds how long a wrong registration in Valkey can last. See reconcile.
+	reconcileInterval = 10 * time.Second
+	// reconcileBatchSize is how many connections one Valkey command of reconcile is about, at most.
+	reconcileBatchSize = 500
 	// valkeyTimeout bounds the Valkey commands that a client or the app waits for.
 	valkeyTimeout = 2 * time.Second
 	// peerConnectTimeout is how long reaching the owner may take: a dead one is to be noticed quickly.
@@ -74,7 +80,7 @@ var errForwardFailed = errors.New("failed to forward to connection owner")
 
 // ClusterSupport is the cluster-mode glue. When the configured Valkey URL is empty,
 // NewClusterSupport returns nil and the surrounding code falls back to single-instance
-// behaviour. Otherwise, Start launches the heartbeat and sweeper goroutines; Stop tears
+// behaviour. Otherwise, Start launches the heartbeat, sweeper and reconciler goroutines; Stop tears
 // them down and clears this instance's heartbeat key.
 type ClusterSupport struct {
 	client valkey.Client
@@ -86,6 +92,12 @@ type ClusterSupport struct {
 	peerClient *http.Client
 	// peerAnswerTimeout is how long the owner has to answer a forwarded request.
 	peerAnswerTimeout time.Duration
+
+	// myConns are the connections that should be registered in Valkey for this instance. A connection is here from just
+	// before it is registered until it is deregistered, i.e. until the app has been notified of its end: longer than in
+	// the registry of wsConnections.
+	myConns    map[contract.ConnectionID]struct{}
+	myConnsMux sync.Mutex
 
 	stopLoops context.CancelFunc
 	wg        sync.WaitGroup
@@ -126,7 +138,7 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 		DisableCache: true,
 		// We talk to a single Valkey instance, not a Redis Cluster. Disabling cluster
 		// autodetection avoids a slot-routing failure in MULTI/EXEC (the owner key
-		// and the per-owner shard hash to different slots) and matches the current
+		// and the owner's connections hash to different slots) and matches the current
 		// single-Valkey deployment in deploy/k8s/valkey-deployment.yaml.
 		ForceSingleClient: true,
 	})
@@ -152,6 +164,7 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 		// Not shorter than what a push can take at the owner. Otherwise, the app could be told that a push failed, which
 		// is delivered later.
 		peerAnswerTimeout: conf.Push.RegistrationWaitTimeout + conf.Push.SendLockTimeout + defaultClientWriteTimeout + peerAnswerMargin,
+		myConns:           make(map[contract.ConnectionID]struct{}),
 		stopLoops:         func() {},
 	}
 }
@@ -166,7 +179,7 @@ func addrOfOwner(ownerId string) string {
 	return addr
 }
 
-// Start launches the heartbeat and sweeper goroutines. It also writes an initial heartbeat
+// Start launches the heartbeat, sweeper and reconciler goroutines. It also writes an initial heartbeat
 // synchronously so that any connections registered immediately afterwards are not seen as
 // orphans by a fast-moving sweeper on a peer.
 func (c *ClusterSupport) Start(ctx context.Context) error {
@@ -182,6 +195,7 @@ func (c *ClusterSupport) Start(ctx context.Context) error {
 	c.stopLoops = stopLoops
 	c.wg.Go(func() { c.heartbeatLoop(loopsCtx) })
 	c.wg.Go(func() { c.sweeperLoop(loopsCtx) })
+	c.wg.Go(func() { c.reconcilerLoop(loopsCtx) })
 	logger.Info().Msg("cluster support started")
 	return nil
 }
@@ -202,7 +216,13 @@ func (c *ClusterSupport) Stop(ctx context.Context) {
 	c.client.Close()
 }
 
+// registerConnection records in Valkey that this instance has the connection. If that fails, reconcile makes up for it.
 func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract.ConnectionID) error {
+	// Before Valkey, so that reconcile doesn't take the entry for a stale one
+	c.myConnsMux.Lock()
+	c.myConns[connId] = struct{}{}
+	c.myConnsMux.Unlock()
+
 	ctx, cancel := context.WithTimeout(ctx, valkeyTimeout)
 	defer cancel()
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster").Str(contract.ConnectionIDKey, string(connId)).Logger()
@@ -222,7 +242,13 @@ func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract
 	return nil
 }
 
+// deregisterConnection removes the connection from Valkey. If that fails, reconcile makes up for it.
 func (c *ClusterSupport) deregisterConnection(ctx context.Context, connId contract.ConnectionID) error {
+	// Also if Valkey fails, so that reconcile takes the entry for a stale one, and removes it
+	c.myConnsMux.Lock()
+	delete(c.myConns, connId)
+	c.myConnsMux.Unlock()
+
 	// Also when the connection has ended because its context was canceled
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), valkeyTimeout)
 	defer cancel()
@@ -452,7 +478,7 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 		}
 	}
 	if err := c.client.Do(ctx, c.client.B().Del().Key(keyConnsByOwner+ownerId).Build()).Error(); err != nil {
-		logger.Warn().Err(err).Msg("failed to delete connections shard")
+		logger.Warn().Err(err).Msg("failed to delete the owner's connections")
 	}
 	return nil
 }
@@ -471,4 +497,155 @@ func (c *ClusterSupport) notifyDisconnected(ctx context.Context, connId contract
 	if !appclient.IsSuccess(status) {
 		logger.Warn().Int("status", status).Msg("the app refused the disconnect notification")
 	}
+}
+
+func (c *ClusterSupport) reconcilerLoop(ctx context.Context) {
+	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
+
+	t := time.NewTicker(reconcileInterval)
+	defer t.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
+				logger.Warn().Err(err).Msg("reconciling failed")
+			}
+		}
+	}
+}
+
+// reconcile makes the registrations of this instance in Valkey match the connections that it has:
+//   - It removes the entries that a failed deregistration left behind. The app isn't notified: it was, when the
+//     connection ended.
+//   - It registers the connections again whose entries are missing, because the registration failed, Valkey lost its
+//     data, or a peer took this instance for dead.
+func (c *ClusterSupport) reconcile(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, reconcileInterval)
+	defer cancel()
+	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
+
+	// Valkey first, my connections second: what is registered in the meantime is then not taken for stale.
+	persisted, err := c.persistedConns(ctx)
+	if err != nil {
+		return err
+	}
+	inMemory := c.snapshotMyConns()
+
+	var stale []string
+	for connId := range persisted {
+		if _, ok := inMemory[contract.ConnectionID(connId)]; !ok {
+			stale = append(stale, connId)
+		}
+	}
+	if len(stale) > 0 {
+		logger.Warn().Int("count", len(stale)).Msg("removing stale registrations")
+		if err := c.removeEntries(ctx, stale); err != nil {
+			return err
+		}
+	}
+
+	var missing, toCheck []string
+	for connId := range inMemory {
+		if _, ok := persisted[string(connId)]; ok {
+			toCheck = append(toCheck, string(connId))
+		} else {
+			missing = append(missing, string(connId))
+		}
+	}
+	withoutOwner, err := c.withoutOwnerKey(ctx, toCheck)
+	if err != nil {
+		return err
+	}
+	missing = append(missing, withoutOwner...)
+	if len(missing) == 0 {
+		return nil
+	}
+	logger.Warn().Int("count", len(missing)).Msg("registering connections again")
+	return c.registerAgain(ctx, missing)
+}
+
+// persistedConns returns the connections that Valkey has for this instance.
+func (c *ClusterSupport) persistedConns(ctx context.Context) (map[string]struct{}, error) {
+	connIds, err := c.client.Do(ctx, c.client.B().Hkeys().Key(keyConnsByOwner+c.myId).Build()).AsStrSlice()
+	if err != nil {
+		return nil, fmt.Errorf("hkeys: %w", err)
+	}
+	persisted := make(map[string]struct{}, len(connIds))
+	for _, connId := range connIds {
+		persisted[connId] = struct{}{}
+	}
+	return persisted, nil
+}
+
+func (c *ClusterSupport) snapshotMyConns() map[contract.ConnectionID]struct{} {
+	c.myConnsMux.Lock()
+	defer c.myConnsMux.Unlock()
+	return maps.Clone(c.myConns)
+}
+
+// withoutOwnerKey returns those of the connections that have no owner key.
+func (c *ClusterSupport) withoutOwnerKey(ctx context.Context, connIds []string) ([]string, error) {
+	var without []string
+	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+		owners, err := c.client.Do(ctx, c.client.B().Mget().Key(ownerKeys(connIdBatch)...).Build()).ToArray()
+		if err != nil {
+			return nil, fmt.Errorf("mget: %w", err)
+		}
+		for i := range owners {
+			if owners[i].IsNil() {
+				without = append(without, connIdBatch[i])
+			}
+		}
+	}
+	return without, nil
+}
+
+// registerAgain writes the entries of the connections. A connection that is deregistered in the meantime may get its
+// entries back: the next round of reconcile removes them.
+func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) error {
+	// If Valkey lost its data, the heartbeat is missing, too. Without it, a sweeper would reap the connections.
+	if err := c.writeHeartbeat(ctx); err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+
+	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+		persistOwners := c.client.B().Mset().KeyValue()
+		persistMine := c.client.B().Hset().Key(keyConnsByOwner + c.myId).FieldValue()
+		for _, connId := range connIdBatch {
+			persistOwners = persistOwners.KeyValue(keyOwner+connId, c.myId)
+			persistMine = persistMine.FieldValue(connId, "")
+		}
+		for _, resp := range c.client.DoMulti(ctx, persistOwners.Build(), persistMine.Build()) {
+			if err := resp.Error(); err != nil {
+				return fmt.Errorf("register again: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// removeEntries deletes the entries of the connections, which are registered for this instance.
+func (c *ClusterSupport) removeEntries(ctx context.Context, connIds []string) error {
+	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+		for _, resp := range c.client.DoMulti(ctx,
+			c.client.B().Del().Key(ownerKeys(connIdBatch)...).Build(),
+			c.client.B().Hdel().Key(keyConnsByOwner+c.myId).Field(connIdBatch...).Build(),
+		) {
+			if err := resp.Error(); err != nil {
+				return fmt.Errorf("remove entries: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func ownerKeys(connIds []string) []string {
+	keys := make([]string, len(connIds))
+	for i, connId := range connIds {
+		keys[i] = keyOwner + connId
+	}
+	return keys
 }

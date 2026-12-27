@@ -114,7 +114,7 @@ func connectHandler(
 
 		if clusterSupport != nil {
 			// Before the app learns of the id, too: it may push through any instance. A failure is logged, and leaves the
-			// connection reachable through this instance only.
+			// connection reachable through this instance only, until the cluster support makes up for it.
 			_ = clusterSupport.registerConnection(requestContext, conn.id)
 			defer func() { _ = clusterSupport.deregisterConnection(requestContext, conn.id) }()
 		}
