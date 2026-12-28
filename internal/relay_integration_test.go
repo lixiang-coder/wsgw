@@ -15,6 +15,7 @@ import (
 	"time"
 	"wsgw/internal/config"
 	"wsgw/internal/contract"
+	"wsgw/test/metricstest"
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -34,7 +35,7 @@ func testRelaySettings() config.RelaySettings {
 type relayFixture struct {
 	gateway *httptest.Server
 	app     *httptest.Server
-	metrics metrics
+	metrics metricstest.Metrics
 	// arrived gets the messages that have reached the app, before any stall.
 	arrived chan string
 	// handled gets the messages the app has handled, and "disconnected" for a disconnect notification.
@@ -56,7 +57,7 @@ func newRelayFixture(t *testing.T, settings config.RelaySettings) *relayFixture 
 // newRelayFixtureWithClient returns a fixture whose gateway calls the app with httpClient.
 func newRelayFixtureWithClient(t *testing.T, settings config.RelaySettings, httpClient *http.Client) *relayFixture {
 	f := &relayFixture{
-		metrics: collectMetrics(t),
+		metrics: metricstest.Collect(t),
 		arrived: make(chan string, 100),
 		handled: make(chan string, 100),
 		stalls:  make(map[string]chan struct{}),
@@ -116,14 +117,14 @@ func (f *relayFixture) stall(t *testing.T, client *relayClient) (release func())
 
 func (f *relayFixture) eventuallyCounted(t *testing.T, name string, expected int64) {
 	t.Helper()
-	require.Eventually(t, func() bool { return f.metrics.count(t, name) == expected }, 2*time.Second, 5*time.Millisecond, name)
+	require.Eventually(t, func() bool { return f.metrics.Count(t, name) == expected }, 2*time.Second, 5*time.Millisecond, name)
 }
 
 func (f *relayFixture) eventuallyFilled(t *testing.T, empty, low, high, full int64) {
 	t.Helper()
 	expected := map[string]int64{"empty": empty, "low": low, "high": high, "full": full}
 	require.Eventually(t, func() bool {
-		actual := f.metrics.byTag(t, "wsgw.relay.buffer.connections", "fill")
+		actual := f.metrics.ByTag(t, "wsgw.relay.buffer.connections", "fill")
 		return fmt.Sprint(actual) == fmt.Sprint(expected)
 	}, 2*time.Second, 5*time.Millisecond, "expected fill bands: %v", expected)
 }
@@ -145,14 +146,14 @@ func TestRelayBuffersWhileTheAppIsStalled(t *testing.T) {
 	f.eventuallyFilled(t, 0, 0, 1, 0)
 	client.send(t, "4")
 	f.eventuallyFilled(t, 0, 0, 0, 1)
-	require.Zero(t, f.metrics.count(t, "wsgw.relay.enqueue.wait"), "no frame had to wait yet")
+	require.Zero(t, f.metrics.Count(t, "wsgw.relay.enqueue.wait"), "no frame had to wait yet")
 
 	release()
 	for i := range 5 {
 		require.Equal(t, fmt.Sprint(i), receive(t, f.handled))
 	}
 	f.eventuallyFilled(t, 1, 0, 0, 0)
-	require.Eventually(t, func() bool { return f.metrics.byTag(t, "wsgw.relay.latency", "phase")["response"] == 5 }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return f.metrics.ByTag(t, "wsgw.relay.latency", "phase")["response"] == 5 }, time.Second, 5*time.Millisecond)
 }
 
 func TestStalledRelaySparesTheOtherConnections(t *testing.T) {
@@ -190,7 +191,7 @@ func TestRelayDropsAFrameWhenTheBufferStaysFull(t *testing.T) {
 	client.send(t, "later")
 	require.Equal(t, "later", receive(t, f.handled), "\"dropped\" would come before it")
 	// Not any earlier: the wait is recorded only after the drop.
-	require.Equal(t, int64(1), f.metrics.count(t, "wsgw.relay.enqueue.wait"), "only \"dropped\" had to wait")
+	require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.relay.enqueue.wait"), "only \"dropped\" had to wait")
 }
 
 // While a frame waits for space, the gateway doesn't read the next one. A frame that gets space in time isn't dropped.
@@ -221,8 +222,8 @@ func TestRelayStopsReadingWhileAFrameWaits(t *testing.T) {
 		require.Equal(t, fmt.Sprint(i), receive(t, f.handled))
 	}
 	require.NoError(t, ping(2*time.Second), "the gateway reads again")
-	require.Zero(t, f.metrics.count(t, "wsgw.relay.enqueue.drops"))
-	require.Positive(t, f.metrics.count(t, "wsgw.relay.enqueue.wait"))
+	require.Zero(t, f.metrics.Count(t, "wsgw.relay.enqueue.drops"))
+	require.Positive(t, f.metrics.Count(t, "wsgw.relay.enqueue.wait"))
 }
 
 // The app hears of the disconnect after the frames that the client sent before it, and the relay is gone then.
@@ -295,11 +296,11 @@ func TestRelayRetriesAfterATimeout(t *testing.T) {
 			client.send(t, "slow")
 
 			f.eventuallyCounted(t, "wsgw.relay.retry.exhaustions", 1)
-			require.Equal(t, int64(maxRetries), f.metrics.count(t, "wsgw.relay.retries"))
-			require.Equal(t, int64(maxRetries+1), f.metrics.count(t, "wsgw.relay.attempts"))
-			require.Equal(t, map[string]int64{"response": int64(maxRetries + 1)}, f.metrics.byTag(t, "wsgw.relay.latency", "phase"))
-			require.Zero(t, f.metrics.count(t, "wsgw.relay.retry.budget.drops"))
-			require.Empty(t, f.metrics.byTag(t, "wsgw.relay.failures", "reason"))
+			require.Equal(t, int64(maxRetries), f.metrics.Count(t, "wsgw.relay.retries"))
+			require.Equal(t, int64(maxRetries+1), f.metrics.Count(t, "wsgw.relay.attempts"))
+			require.Equal(t, map[string]int64{"response": int64(maxRetries + 1)}, f.metrics.ByTag(t, "wsgw.relay.latency", "phase"))
+			require.Zero(t, f.metrics.Count(t, "wsgw.relay.retry.budget.drops"))
+			require.Empty(t, f.metrics.ByTag(t, "wsgw.relay.failures", "reason"))
 		})
 	}
 }
@@ -314,8 +315,8 @@ func TestRelayRetriesWithinTheBudget(t *testing.T) {
 	client.send(t, "slow")
 
 	f.eventuallyCounted(t, "wsgw.relay.retry.budget.drops", 1)
-	require.Equal(t, int64(1), f.metrics.count(t, "wsgw.relay.retries"), "the first retry of the window")
-	require.Zero(t, f.metrics.count(t, "wsgw.relay.retry.exhaustions"))
+	require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.relay.retries"), "the first retry of the window")
+	require.Zero(t, f.metrics.Count(t, "wsgw.relay.retry.exhaustions"))
 }
 
 // newBreakableAppClient returns an HTTP client for the gateway's requests to the app. It opens a connection for each
@@ -345,7 +346,7 @@ func TestRelayTimeoutInTheConnectPhase(t *testing.T) {
 	client.send(t, "never arrives")
 
 	f.eventuallyCounted(t, "wsgw.relay.retry.exhaustions", 1)
-	require.Equal(t, map[string]int64{"connect": 2}, f.metrics.byTag(t, "wsgw.relay.latency", "phase"))
+	require.Equal(t, map[string]int64{"connect": 2}, f.metrics.ByTag(t, "wsgw.relay.latency", "phase"))
 	require.Empty(t, f.arrived)
 }
 
@@ -357,9 +358,9 @@ func TestRelayTheAppIsUnreachable(t *testing.T) {
 	breakDialing.Store(true)
 	client.send(t, "lost")
 
-	require.Eventually(t, func() bool { return f.metrics.byTag(t, "wsgw.relay.failures", "reason")["unreachable"] == 1 }, 2*time.Second, 5*time.Millisecond)
-	require.Zero(t, f.metrics.count(t, "wsgw.relay.retries"))
-	require.Empty(t, f.metrics.byTag(t, "wsgw.relay.latency", "phase"))
+	require.Eventually(t, func() bool { return f.metrics.ByTag(t, "wsgw.relay.failures", "reason")["unreachable"] == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Zero(t, f.metrics.Count(t, "wsgw.relay.retries"))
+	require.Empty(t, f.metrics.ByTag(t, "wsgw.relay.latency", "phase"))
 
 	breakDialing.Store(false)
 	client.send(t, "delivered")
@@ -377,10 +378,10 @@ func TestRelayRefusedByTheApp(t *testing.T) {
 			client.send(t, "refused")
 
 			require.Eventually(t, func() bool {
-				return fmt.Sprint(f.metrics.byTag(t, "wsgw.relay.failures", "reason")) == fmt.Sprint(map[string]int64{reason: 1})
+				return fmt.Sprint(f.metrics.ByTag(t, "wsgw.relay.failures", "reason")) == fmt.Sprint(map[string]int64{reason: 1})
 			}, 2*time.Second, 5*time.Millisecond)
-			require.Equal(t, int64(1), f.metrics.count(t, "wsgw.relay.attempts"))
-			require.Empty(t, f.metrics.byTag(t, "wsgw.relay.latency", "phase"))
+			require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.relay.attempts"))
+			require.Empty(t, f.metrics.ByTag(t, "wsgw.relay.latency", "phase"))
 
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()

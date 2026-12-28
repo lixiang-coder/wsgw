@@ -376,18 +376,18 @@ func (wsconns *wsConnections) deleteConnection(conn *connection) {
 func (wsconns *wsConnections) push(ctx context.Context, msg string, connId contract.ConnectionID) error {
 	conn, found := wsconns.getConnection(connId)
 	if !found {
-		wsconns.countPush(ctx, "gone")
+		wsconns.countPush(ctx, pushConnectionGone)
 		return errConnectionGone
 	}
 
 	// The breaker is consulted first: a shed push neither waits at the registration gate, nor for the send lock.
 	if retryAfter, shedding := conn.sendLockTimeoutBreaker.JitteredRemaining(); shedding {
-		wsconns.countPush(ctx, "shed")
+		wsconns.countPush(ctx, pushShed)
 		return congestion.OverloadError{RetryAfter: retryAfter, Reason: "client overloaded"}
 	}
 
 	if err := wsconns.awaitOpen(ctx, conn); err != nil {
-		wsconns.countPush(ctx, "gone")
+		wsconns.countPush(ctx, pushConnectionGone)
 		return err
 	}
 
@@ -395,19 +395,19 @@ func (wsconns *wsConnections) push(ctx context.Context, msg string, connId contr
 	acquired, err := conn.acquireSendLock(ctx, wsconns.settings.SendLockTimeout)
 	wsconns.metrics.sendLockWait.Record(ctx, time.Since(waitStart).Seconds(), pushOutboundHop)
 	if err != nil {
-		wsconns.countPush(ctx, "canceled")
+		wsconns.countPush(ctx, pushCanceled)
 		return err
 	}
 	if !acquired {
 		wsconns.metrics.sendLockTimeouts.Add(ctx, 1, pushOutboundHop)
 		conn.sendLockTimeoutBreaker.Increment()
-		wsconns.countPush(ctx, "send_lock_timeout")
+		wsconns.countPush(ctx, pushTimedOutOnSendLock)
 		return errSendLockTimeout
 	}
 	defer conn.releaseSendLock()
 
 	if conn.state.current() != phaseOpen {
-		wsconns.countPush(ctx, "gone")
+		wsconns.countPush(ctx, pushConnectionGone)
 		return errConnectionGone
 	}
 
@@ -415,12 +415,12 @@ func (wsconns *wsConnections) push(ctx context.Context, msg string, connId contr
 	// stops waiting for its push is no reason to close the client's connection.
 	if err := writeWithTimeout(context.WithoutCancel(ctx), wsconns.clientWriteTimeout, conn.wsIo, msg); err != nil {
 		wsconns.metrics.writeErrors.Add(ctx, 1)
-		wsconns.countPush(ctx, "write_error")
+		wsconns.countPush(ctx, pushWriteFailed)
 		conn.requestClose(nil)
 		return fmt.Errorf("%w: %w", errClientWrite, err)
 	}
 	wsconns.metrics.deliveries.Add(ctx, 1)
-	wsconns.countPush(ctx, "delivered")
+	wsconns.countPush(ctx, pushDelivered)
 	return nil
 }
 
@@ -454,8 +454,22 @@ func (wsconns *wsConnections) pushStarted(ctx context.Context) (finished func(st
 	}
 }
 
-func (wsconns *wsConnections) countPush(ctx context.Context, outcome string) {
-	wsconns.metrics.pushes.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", outcome)))
+// pushOutcome is how a push of the app ended at this instance.
+type pushOutcome string
+
+const (
+	pushDelivered          pushOutcome = "delivered"         // written to the client
+	pushConnectionGone     pushOutcome = "gone"              // the connection doesn't exist or has ended
+	pushShed               pushOutcome = "shed"              // refused by the connection's circuit breaker
+	pushTimedOutOnSendLock pushOutcome = "send_lock_timeout" // earlier pushes to the client took too long
+	pushWriteFailed        pushOutcome = "write_error"       // writing to the client failed
+	pushCanceled           pushOutcome = "canceled"          // the app stopped waiting
+	pushForwarded          pushOutcome = "forwarded"         // the owner answered, whatever its answer was
+	pushForwardingFailed   pushOutcome = "forward_failed"    // the owner couldn't be looked up, reached or asked
+)
+
+func (wsconns *wsConnections) countPush(ctx context.Context, outcome pushOutcome) {
+	wsconns.metrics.pushes.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", string(outcome))))
 }
 
 // disconnect closes the connection on the app's request. It reports whether the connection was found.

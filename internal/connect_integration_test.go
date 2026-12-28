@@ -14,6 +14,7 @@ import (
 	"time"
 	"wsgw/internal/config"
 	"wsgw/internal/contract"
+	"wsgw/test/metricstest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -30,7 +31,7 @@ func connectSettings() config.ConnectSettings {
 type connectFixture struct {
 	gateway  *httptest.Server
 	appCalls atomic.Int64
-	metrics  metrics
+	metrics  metricstest.Metrics
 }
 
 func newConnectFixture(t *testing.T, settings config.ConnectSettings, app http.HandlerFunc) *connectFixture {
@@ -39,7 +40,7 @@ func newConnectFixture(t *testing.T, settings config.ConnectSettings, app http.H
 
 // newConnectFixtureWithClient returns a fixture whose gateway calls the app with httpClient.
 func newConnectFixtureWithClient(t *testing.T, settings config.ConnectSettings, app http.HandlerFunc, httpClient *http.Client) *connectFixture {
-	f := &connectFixture{metrics: collectMetrics(t)}
+	f := &connectFixture{metrics: metricstest.Collect(t)}
 	appServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.appCalls.Add(1)
 		app(w, r)
@@ -93,8 +94,8 @@ func TestConnectTheAppDoesntAnswerInTime(t *testing.T) {
 	require.Equal(t, http.StatusGatewayTimeout, response.StatusCode)
 	require.Less(t, time.Since(start), time.Second)
 
-	require.Equal(t, int64(1), f.metrics.count(t, "wsgw.connect.latency"))
-	require.Equal(t, map[string]int64{"response": 1}, f.metrics.byTag(t, "wsgw.connect.timeouts", "phase"))
+	require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.connect.latency"))
+	require.Equal(t, map[string]int64{"response": 1}, f.metrics.ByTag(t, "wsgw.connect.timeouts", "phase"))
 
 	// A push would wait for a connection that is still being established.
 	client := http.Client{Timeout: time.Second}
@@ -116,7 +117,7 @@ func TestConnectTheAppCantBeReachedInTime(t *testing.T) {
 	f := newConnectFixtureWithClient(t, connectSettings(), slowApp(t, 0), httpClient)
 
 	require.Equal(t, http.StatusGatewayTimeout, f.connect(t).StatusCode)
-	require.Equal(t, map[string]int64{"connect": 1}, f.metrics.byTag(t, "wsgw.connect.timeouts", "phase"))
+	require.Equal(t, map[string]int64{"connect": 1}, f.metrics.ByTag(t, "wsgw.connect.timeouts", "phase"))
 	require.Zero(t, f.appCalls.Load())
 }
 
@@ -146,8 +147,8 @@ func TestConnectTheAppIsUnreachable(t *testing.T) {
 	for range connectSettings().ConnectFailurePreemptThreshold + 2 {
 		require.Equal(t, http.StatusBadGateway, f.connect(t).StatusCode)
 	}
-	require.Zero(t, f.metrics.count(t, "wsgw.connect.latency"))
-	require.Empty(t, f.metrics.byTag(t, "wsgw.connect.timeouts", "phase"))
+	require.Zero(t, f.metrics.Count(t, "wsgw.connect.latency"))
+	require.Empty(t, f.metrics.ByTag(t, "wsgw.connect.timeouts", "phase"))
 }
 
 // Above MaxInFlightConnects, a connect is refused with 503. Its Retry-After is the default hold-down, jittered, as long
@@ -168,14 +169,14 @@ func TestConnectAboveTheInFlightBound(t *testing.T) {
 	}()
 	// Wait until the first connect has reached the app. It is in flight then, too.
 	require.Eventually(t, func() bool { return f.appCalls.Load() == 1 }, time.Second, time.Millisecond)
-	require.Equal(t, int64(1), f.metrics.count(t, "wsgw.connect.inflight"))
+	require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.connect.inflight"))
 
 	response := f.connect(t)
 	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
 	holdDown := int(settings.DefaultAdmissionHoldDown.Seconds())
 	requireRetryAfterWithin(t, response, holdDown/2, holdDown)
 	require.Equal(t, int64(1), f.appCalls.Load(), "the refused connect doesn't reach the app")
-	require.Equal(t, int64(1), f.metrics.count(t, "wsgw.connect.inflight"), "the refused connect doesn't stay in flight")
+	require.Equal(t, int64(1), f.metrics.Count(t, "wsgw.connect.inflight"), "the refused connect doesn't stay in flight")
 }
 
 // A registration timeout is an establishment that failed: it counts towards shedding new connections, as a connect
@@ -193,7 +194,7 @@ func TestRegistrationTimeoutsShedNewConnections(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(appServer.Close)
-	f := &connectFixture{metrics: collectMetrics(t)}
+	f := &connectFixture{metrics: metricstest.Collect(t)}
 	configuration := defaultConfiguration(appServer.URL)
 	configuration.Connect.ConnectFailurePreemptThreshold = 2
 	configuration.Push.RegistrationWaitTimeout = 10 * time.Millisecond
@@ -204,7 +205,7 @@ func TestRegistrationTimeoutsShedNewConnections(t *testing.T) {
 		require.Equal(t, http.StatusUpgradeRequired, f.connect(t).StatusCode, "accepted by the app, but not a WebSocket")
 		require.Equal(t, http.StatusGone, <-pushStatuses)
 	}
-	require.Empty(t, f.metrics.byTag(t, "wsgw.connect.timeouts", "phase"), "the app has answered every connect in time")
+	require.Empty(t, f.metrics.ByTag(t, "wsgw.connect.timeouts", "phase"), "the app has answered every connect in time")
 
 	require.Equal(t, http.StatusServiceUnavailable, f.connect(t).StatusCode)
 }

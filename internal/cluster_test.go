@@ -3,6 +3,7 @@ package wsgw
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,10 @@ import (
 	"wsgw/internal/appclient"
 	"wsgw/internal/config"
 	"wsgw/internal/contract"
+	"wsgw/test/metricstest"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,11 +38,22 @@ func newTestInstance(t *testing.T, store *miniredis.Miniredis, addr string, app 
 	return cluster
 }
 
-func pushThrough(cluster *ClusterSupport, connId string) *httptest.ResponseRecorder {
+// pushThrough pushes to the connection through the instance, as the app would. Cancel ctx to simulate that the app
+// gives up.
+func pushThrough(ctx context.Context, cluster *ClusterSupport, connId string) *httptest.ResponseRecorder {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	engine.POST(fmt.Sprintf("%s/:%s", contract.MessagePath, contract.ConnIdPathParamName), pushHandler(newTestConnections(testSettings), 1024, cluster))
-	return post(engine, contract.MessagePath+"/"+connId)
+	answer := httptest.NewRecorder()
+	engine.ServeHTTP(answer, httptest.NewRequestWithContext(ctx, http.MethodPost, contract.MessagePath+"/"+connId, strings.NewReader("hello")))
+	return answer
+}
+
+// requireForwarded checks how the only push was counted: as a forwarded request, and among the pushes.
+func requireForwarded(t *testing.T, metrics metricstest.Metrics, forward forwardOutcome, push pushOutcome) {
+	t.Helper()
+	require.Equal(t, map[string]int64{"/message " + string(forward): 1}, metrics.ByTag(t, "wsgw.cluster.forwards", "path", "outcome"))
+	require.Equal(t, map[string]int64{string(push): 1}, metrics.ByTag(t, "wsgw.push.attempts", "outcome"))
 }
 
 // The app gets the owner's answer as it is, so that it is told to slow down, whichever instance it pushes through.
@@ -53,36 +67,85 @@ func TestOwnersAnswerIsPassedOn(t *testing.T) {
 				w.WriteHeader(status)
 			}))
 			defer owner.Close()
+			metrics := metricstest.Collect(t)
 			cluster, store := newTestCluster(t, nil)
 			require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")+"/run1"))
 
-			answer := pushThrough(cluster, "c1")
+			answer := pushThrough(context.Background(), cluster, "c1")
 
 			require.Equal(t, status, answer.Code)
 			if status == http.StatusServiceUnavailable {
 				require.Equal(t, "7", answer.Header().Get("Retry-After"))
 			}
+			requireForwarded(t, metrics, forwardAnswered, pushForwarded)
 		})
 	}
 }
 
 // An owner that can't be reached may be back soon: 502, and its entry stays.
-func TestPushToAnUnreachableOwner(t *testing.T) {
+func TestPushFailsButTheEntryStaysWhenTheOwnerIsUnreachable(t *testing.T) {
 	owner := httptest.NewServer(http.NotFoundHandler())
 	owner.Close()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")+"/run1"))
 
-	require.Equal(t, http.StatusBadGateway, pushThrough(cluster, "c1").Code)
+	require.Equal(t, http.StatusBadGateway, pushThrough(context.Background(), cluster, "c1").Code)
 	require.True(t, store.Exists(keyOwner+"c1"))
+	requireForwarded(t, metrics, forwardOwnerUnreachable, pushForwardingFailed)
+}
+
+func TestPushFailsWhenTheOwnerCannotBeLookedUp(t *testing.T) {
+	metrics := metricstest.Collect(t)
+	cluster, store := newTestCluster(t, nil)
+	store.SetError("down")
+
+	require.Equal(t, http.StatusInternalServerError, pushThrough(context.Background(), cluster, "c1").Code)
+	requireForwarded(t, metrics, forwardOwnerLookupFailed, pushForwardingFailed)
+}
+
+// The app that stops waiting is no sign of a problem with the owner.
+func TestForwardedPushIsCountedAsCanceledWhenTheAppGivesUp(t *testing.T) {
+	pushArrived := make(chan struct{})
+	owner := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // only after this does the server notice that the forwarder hangs up
+		close(pushArrived)
+		<-r.Context().Done() // never answers
+	}))
+	defer owner.Close()
+	metrics := metricstest.Collect(t)
+	cluster, store := newTestCluster(t, nil)
+	require.NoError(t, store.Set(keyOwner+"c1", strings.TrimPrefix(owner.URL, "http://")+"/run1"))
+
+	// The app pushes, and gives up while the owner is still busy with the push.
+	appCtx, appGivesUp := context.WithCancel(context.Background())
+	defer appGivesUp()
+	go func() {
+		<-pushArrived
+		appGivesUp()
+	}()
+	pushThrough(appCtx, cluster, "c1")
+
+	require.True(t, store.Exists(keyOwner+"c1"))
+	requireForwarded(t, metrics, forwardCanceled, pushCanceled)
 }
 
 func TestStaleEntryOfThisInstanceIsCleanedUp(t *testing.T) {
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	require.NoError(t, cluster.registerConnection(context.Background(), "c1"))
 
-	require.Equal(t, http.StatusGone, pushThrough(cluster, "c1").Code)
+	require.Equal(t, http.StatusGone, pushThrough(context.Background(), cluster, "c1").Code)
 	require.False(t, store.Exists(keyOwner+"c1"))
+	requireForwarded(t, metrics, forwardEntryStale, pushConnectionGone)
+}
+
+// registerFor writes the Valkey entries of a connection that ownerId has, without a running instance of that owner.
+func registerFor(t *testing.T, store *miniredis.Miniredis, ownerId string, connId string) {
+	t.Helper()
+	require.NoError(t, store.Set(keyOwner+connId, ownerId))
+	_, err := store.SAdd(keyConnsByOwner+ownerId, connId)
+	require.NoError(t, err)
 }
 
 // The sweeper tells the app about the connections of an instance without a heartbeat, and leaves the others alone.
@@ -92,12 +155,10 @@ func TestSweeperReapsDeadOwners(t *testing.T) {
 		notified = append(notified, r.Method+" "+r.URL.Path)
 	}))
 	defer app.Close()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
-	for connId, owner := range map[string]string{"c1": "dead:1/run1", "c2": "alive:1/run1"} {
-		require.NoError(t, store.Set(keyOwner+connId, owner))
-		_, err := store.SAdd(keyConnsByOwner+owner, connId)
-		require.NoError(t, err)
-	}
+	registerFor(t, store, "dead:1/run1", "c1")
+	registerFor(t, store, "alive:1/run1", "c2")
 	require.NoError(t, store.Set(keyHeartbeat+"alive:1/run1", "0"))
 
 	cluster.sweepOnce(context.Background())
@@ -107,6 +168,89 @@ func TestSweeperReapsDeadOwners(t *testing.T) {
 	require.False(t, store.Exists(keyConnsByOwner+"dead:1/run1"))
 	require.True(t, store.Exists(keyOwner+"c2"))
 	require.False(t, store.Exists(keySweepLock))
+	require.Equal(t, int64(1), metrics.Count(t, "wsgw.cluster.dead_owners"))
+	require.Equal(t, int64(1), metrics.Count(t, "wsgw.cluster.reaped_connections"))
+	require.Empty(t, metrics.ByTag(t, "wsgw.cluster.reap.notification_failures", "reason"))
+	require.Equal(t, map[string]int64{"ok": 1}, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
+}
+
+// The connections are cleaned up even if the app doesn't take the notification.
+func TestSweeperReapsWhenTheAppCannotBeNotified(t *testing.T) {
+	answering := func(status int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+	}
+	unreachable := answering(http.StatusNoContent)
+	unreachable.Close()
+	appsByNotificationFailure := map[string]*httptest.Server{
+		"4xx":         answering(http.StatusUnauthorized),
+		"5xx":         answering(http.StatusInternalServerError),
+		"unreachable": unreachable,
+	}
+	for reason, app := range appsByNotificationFailure {
+		t.Run(reason, func(t *testing.T) {
+			defer app.Close()
+			metrics := metricstest.Collect(t)
+			cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
+			registerFor(t, store, "dead:1/run1", "c1")
+
+			cluster.sweepOnce(context.Background())
+
+			require.False(t, store.Exists(keyOwner+"c1"))
+			require.False(t, store.Exists(keyConnsByOwner+"dead:1/run1"))
+			require.Equal(t, map[string]int64{reason: 1}, metrics.ByTag(t, "wsgw.cluster.reap.notification_failures", "reason"))
+			require.Equal(t, int64(1), metrics.Count(t, "wsgw.cluster.reaped_connections"))
+			require.Equal(t, map[string]int64{"ok": 1}, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
+		})
+	}
+}
+
+// If looking up the connections of a dead owner fails, the other dead owners are reaped all the same, and this one in
+// the next sweep.
+func TestSweeperReapsTheOthersWhenOneDeadOwnerFails(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer app.Close()
+	metrics := metricstest.Collect(t)
+	cluster, store := newTestCluster(t, appclient.New(app.URL, app.Client()))
+	registerFor(t, store, "dead:1/run1", "c1")
+	registerFor(t, store, "dead:2/run1", "c2")
+	store.Server().SetPreHook(func(peer *server.Peer, cmd string, args ...string) bool {
+		if cmd == "SMEMBERS" && args[0] == keyConnsByOwner+"dead:1/run1" {
+			peer.WriteError("temporary failure")
+			return true
+		}
+		return false
+	})
+
+	cluster.sweepOnce(context.Background())
+
+	require.True(t, store.Exists(keyOwner+"c1"))
+	require.False(t, store.Exists(keyOwner+"c2"))
+	require.Equal(t, int64(2), metrics.Count(t, "wsgw.cluster.dead_owners"))
+	require.Equal(t, int64(1), metrics.Count(t, "wsgw.cluster.reaped_connections"))
+	require.Equal(t, map[string]int64{"error": 1}, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
+
+	store.Server().SetPreHook(nil)
+	cluster.sweepOnce(context.Background())
+
+	require.False(t, store.Exists(keyOwner+"c1"))
+	require.Equal(t, int64(3), metrics.Count(t, "wsgw.cluster.dead_owners"), "dead:1 is counted each time it is found")
+	require.Equal(t, int64(2), metrics.Count(t, "wsgw.cluster.reaped_connections"))
+	require.Equal(t, map[string]int64{"error": 1, "ok": 1}, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
+}
+
+func TestSweeperBacksOutWhileAnotherInstanceIsSweeping(t *testing.T) {
+	metrics := metricstest.Collect(t)
+	backingOut, store := newTestCluster(t, nil)
+	registerFor(t, store, "dead:1/run1", "c1")
+
+	// Another instance is in the middle of a sweep: it holds the lock.
+	require.NoError(t, store.Set(keySweepLock, "sweeping:1/run1"))
+
+	backingOut.sweepOnce(context.Background())
+
+	require.True(t, store.Exists(keyOwner+"c1"))
+	require.True(t, store.Exists(keySweepLock))
+	require.Empty(t, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
 }
 
 // A crashed instance that is back at the same address is another owner: its heartbeat doesn't keep the connections of
@@ -123,13 +267,15 @@ func TestSweeperReapsThePreviousRun(t *testing.T) {
 	require.NoError(t, previous.writeHeartbeat(ctx))
 	require.NoError(t, previous.registerConnection(ctx, "c1"))
 
+	metrics := metricstest.Collect(t)
 	restarted := newTestInstance(t, store, "me:1", appclient.New(app.URL, app.Client()))
 	store.FastForward(heartbeatTTL)
 	require.NoError(t, restarted.writeHeartbeat(ctx))
 	require.NoError(t, restarted.registerConnection(ctx, "c2"))
 
 	// The app is told that the connection is gone, but it is left to the sweeper, which sends the notification.
-	require.Equal(t, http.StatusGone, pushThrough(restarted, "c1").Code)
+	require.Equal(t, http.StatusGone, pushThrough(ctx, restarted, "c1").Code)
+	requireForwarded(t, metrics, forwardConnectionGone, pushConnectionGone)
 
 	restarted.sweepOnce(ctx)
 
@@ -164,22 +310,29 @@ func requireRegistered(t *testing.T, cluster *ClusterSupport, store *miniredis.M
 
 func TestReconcileRemovesWhatAFailedDeregistrationLeft(t *testing.T) {
 	ctx := context.Background()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	require.NoError(t, cluster.registerConnection(ctx, "c1"))
 	require.NoError(t, cluster.registerConnection(ctx, "c2"))
 	store.SetError("down")
 	require.Error(t, cluster.deregisterConnection(ctx, "c1"))
-	require.Error(t, cluster.reconcile(ctx))
+	cluster.reconcileOnce(ctx)
 	store.SetError("")
 	requireRegistered(t, cluster, store, "c1", "c2")
+	require.Equal(t, map[string]int64{"deregister": 1}, metrics.ByTag(t, "wsgw.cluster.registration_failures", "operation"))
+	require.Equal(t, map[string]int64{"error": 1}, metrics.ByTag(t, "wsgw.cluster.reconcile.duration", "outcome"))
+	require.Empty(t, metrics.ByTag(t, "wsgw.cluster.reconciled_connections", "correction"))
 
-	require.NoError(t, cluster.reconcile(ctx))
+	cluster.reconcileOnce(ctx)
 
 	requireRegistered(t, cluster, store, "c2")
+	require.Equal(t, map[string]int64{"error": 1, "ok": 1}, metrics.ByTag(t, "wsgw.cluster.reconcile.duration", "outcome"))
+	require.Equal(t, map[string]int64{"removed": 1}, metrics.ByTag(t, "wsgw.cluster.reconciled_connections", "correction"))
 }
 
 func TestReconcileMakesUpForAFailedRegistration(t *testing.T) {
 	ctx := context.Background()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	store.SetError("down")
 	require.Error(t, cluster.registerConnection(ctx, "c1"))
@@ -188,11 +341,14 @@ func TestReconcileMakesUpForAFailedRegistration(t *testing.T) {
 	require.NoError(t, cluster.reconcile(ctx))
 
 	requireRegistered(t, cluster, store, "c1")
+	require.Equal(t, map[string]int64{"register": 1}, metrics.ByTag(t, "wsgw.cluster.registration_failures", "operation"))
+	require.Equal(t, map[string]int64{"registered": 1}, metrics.ByTag(t, "wsgw.cluster.reconciled_connections", "correction"))
 }
 
 // The heartbeat has to be back, too: otherwise, a sweeper would reap the connections.
-func TestReconcileAfterValkeyLostItsData(t *testing.T) {
+func TestReconcileRestoresEverythingAfterValkeyLostItsData(t *testing.T) {
 	ctx := context.Background()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	var connIds []string
 	for i := range 2*reconcileBatchSize + 1 {
@@ -206,10 +362,12 @@ func TestReconcileAfterValkeyLostItsData(t *testing.T) {
 
 	requireRegistered(t, cluster, store, connIds...)
 	require.True(t, store.Exists(keyHeartbeat+cluster.myId))
+	require.Equal(t, map[string]int64{"registered": int64(len(connIds))}, metrics.ByTag(t, "wsgw.cluster.reconciled_connections", "correction"))
 }
 
 func TestReconcileRestoresAMissingOwnerKey(t *testing.T) {
 	ctx := context.Background()
+	metrics := metricstest.Collect(t)
 	cluster, store := newTestCluster(t, nil)
 	require.NoError(t, cluster.registerConnection(ctx, "c1"))
 	require.NoError(t, cluster.registerConnection(ctx, "c2"))
@@ -218,10 +376,11 @@ func TestReconcileRestoresAMissingOwnerKey(t *testing.T) {
 	require.NoError(t, cluster.reconcile(ctx))
 
 	requireRegistered(t, cluster, store, "c1", "c2")
+	require.Equal(t, map[string]int64{"registered": 1}, metrics.ByTag(t, "wsgw.cluster.reconciled_connections", "correction"))
 }
 
 // While the entries are being reconciled, some connections come and go, and others stay. Only the latter end up registered.
-func TestReconcileWhileConnectionsComeAndGo(t *testing.T) {
+func TestReconcileKeepsOnlyLiveConnectionsWhileOthersComeAndGo(t *testing.T) {
 	ctx := context.Background()
 	cluster, store := newTestCluster(t, nil)
 	var workers sync.WaitGroup

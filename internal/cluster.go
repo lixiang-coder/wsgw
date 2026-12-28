@@ -92,6 +92,7 @@ type ClusterSupport struct {
 	peerClient *http.Client
 	// peerAnswerTimeout is how long the owner has to answer a forwarded request.
 	peerAnswerTimeout time.Duration
+	metrics           clusterMetrics
 
 	// myConns are the connections that should be registered in Valkey for this instance. A connection is here from just
 	// before it is registered until it is deregistered, i.e. until the app has been notified of its end: longer than in
@@ -164,6 +165,7 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 		// Not shorter than what a push can take at the owner. Otherwise, the app could be told that a push failed, which
 		// is delivered later.
 		peerAnswerTimeout: conf.Push.RegistrationWaitTimeout + conf.Push.SendLockTimeout + defaultClientWriteTimeout + peerAnswerMargin,
+		metrics:           newClusterMetrics(),
 		myConns:           make(map[contract.ConnectionID]struct{}),
 		stopLoops:         func() {},
 	}
@@ -236,6 +238,7 @@ func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract
 	resps := c.client.DoMulti(ctx, cmds...)
 	for _, resp := range resps {
 		if err := resp.Error(); err != nil {
+			c.metrics.countRegistrationFailure(ctx, "register")
 			logger.Error().Err(err).Msg("registerConnection failed")
 			return fmt.Errorf("registerConnection: %w", err)
 		}
@@ -264,6 +267,7 @@ func (c *ClusterSupport) deregisterConnection(ctx context.Context, connId contra
 	resps := c.client.DoMulti(ctx, cmds...)
 	for _, resp := range resps {
 		if err := resp.Error(); err != nil {
+			c.metrics.countRegistrationFailure(ctx, "deregister")
 			logger.Error().Err(err).Msg("deregisterConnection failed")
 			return fmt.Errorf("deregisterConnection: %w", err)
 		}
@@ -300,16 +304,29 @@ func (c *ClusterSupport) forwardDisconnect(ctx context.Context, connId contract.
 func (c *ClusterSupport) forward(ctx context.Context, path string, connId contract.ConnectionID, body string) (peerAnswer, error) {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster").Str(contract.ConnectionIDKey, string(connId)).Logger()
 
+	outcome := forwardRequestInvalid
+	defer func() { c.metrics.countForward(ctx, path, outcome) }()
+	// failedWith is for the failures that are also what the app's giving up looks like.
+	failedWith := func(failure forwardOutcome) forwardOutcome {
+		if ctx.Err() != nil {
+			return forwardCanceled
+		}
+		return failure
+	}
+
 	ownerId, err := c.lookUpOwner(ctx, connId)
 	if valkey.IsValkeyNil(err) {
+		outcome = forwardConnectionGone
 		return peerAnswer{}, errOwnerNotFound
 	}
 	if err != nil {
+		outcome = failedWith(forwardOwnerLookupFailed)
 		logger.Error().Err(err).Msg("owner lookup failed")
 		return peerAnswer{}, fmt.Errorf("owner lookup: %w", err)
 	}
 
 	if ownerId == c.myId {
+		outcome = forwardEntryStale
 		logger.Warn().Msg("stale self-owned entry — cleaning up")
 		_ = c.deregisterConnection(ctx, connId)
 		return peerAnswer{}, errOwnerNotFound
@@ -317,6 +334,7 @@ func (c *ClusterSupport) forward(ctx context.Context, path string, connId contra
 
 	ownerAddr := addrOfOwner(ownerId)
 	if ownerAddr == addrOfOwner(c.myId) {
+		outcome = forwardConnectionGone
 		logger.Info().Str("ownerId", ownerId).Msg("the connection belonged to a previous run of this instance")
 		return peerAnswer{}, errOwnerNotFound
 	}
@@ -339,11 +357,13 @@ func (c *ClusterSupport) forward(ctx context.Context, path string, connId contra
 
 	resp, err := c.peerClient.Do(req)
 	if err != nil {
+		outcome = failedWith(forwardOwnerUnreachable)
 		logger.Error().Err(err).Str("ownerId", ownerId).Msg("forwarding HTTP call failed")
 		return peerAnswer{}, errForwardFailed
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	outcome = forwardAnswered
 	return peerAnswer{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}, nil
 }
 
@@ -395,6 +415,7 @@ func (c *ClusterSupport) sweeperLoop(ctx context.Context) {
 	}
 }
 
+// sweepOnce runs a sweep, unless another instance is at it, and records how it went.
 func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Logger()
 
@@ -417,13 +438,27 @@ func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 	}
 	defer c.releaseSweepLock(ctx)
 
+	start := time.Now()
+	err = c.sweep(ctx)
+	if ctx.Err() != nil {
+		return // a sweep cut short by Stop says nothing about how long sweeps take
+	}
+	c.metrics.sweepFinished(ctx, start, err)
+	if err != nil {
+		logger.Warn().Err(err).Msg("sweep failed")
+	}
+}
+
+// sweep reaps the connections of the dead owners. An owner that can't be reaped doesn't keep it from going on with the
+// others: the error is about all of them.
+func (c *ClusterSupport) sweep(ctx context.Context) error {
+	var reapErrs []error
 	var cursor uint64
 	for {
 		scanCmd := c.client.B().Scan().Cursor(cursor).Match(keyConnsByOwner + "*").Count(100).Build()
 		entry, scanErr := c.client.Do(ctx, scanCmd).AsScanEntry()
 		if scanErr != nil {
-			logger.Error().Err(scanErr).Msg("sweep scan failed")
-			return
+			return errors.Join(append(reapErrs, fmt.Errorf("scan: %w", scanErr))...)
 		}
 		for _, key := range entry.Elements {
 			ownerId := key[len(keyConnsByOwner):]
@@ -431,12 +466,12 @@ func (c *ClusterSupport) sweepOnce(ctx context.Context) {
 				continue
 			}
 			if err := c.reapIfDead(ctx, ownerId); err != nil {
-				logger.Warn().Err(err).Str("ownerId", ownerId).Msg("reap failed")
+				reapErrs = append(reapErrs, fmt.Errorf("reap %s: %w", ownerId, err))
 			}
 		}
 		cursor = entry.Cursor
 		if cursor == 0 {
-			break
+			return errors.Join(reapErrs...)
 		}
 	}
 }
@@ -463,6 +498,7 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 	}
 
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str("ownerId", ownerId).Logger()
+	c.metrics.deadOwners.Add(ctx, 1)
 	logger.Info().Msg("owner declared dead — reaping connections")
 
 	connIds, err := c.client.Do(ctx, c.client.B().Smembers().Key(keyConnsByOwner+ownerId).Build()).AsStrSlice()
@@ -475,6 +511,10 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 			return ctx.Err() // the rest is left to the next sweeper
 		}
 		c.notifyDisconnected(ctx, contract.ConnectionID(idStr))
+		if ctx.Err() != nil {
+			return ctx.Err() // the app may not have been notified: this one is left to the next sweeper, too
+		}
+		c.metrics.reapedConnections.Add(ctx, 1)
 		if err := c.client.Do(ctx, c.client.B().Del().Key(keyOwner+idStr).Build()).Error(); err != nil {
 			logger.Warn().Err(err).Str(contract.ConnectionIDKey, idStr).Msg("failed to delete owner key")
 		}
@@ -493,17 +533,19 @@ func (c *ClusterSupport) notifyDisconnected(ctx context.Context, connId contract
 
 	status, err := c.app.Send(ctx, http.MethodPost, c.app.DisconnectedURL(connId), nil, http.Header{}, reapNotifyTimeout)
 	if err != nil {
+		if ctx.Err() == nil { // otherwise, it is this instance that gave up, and the next sweeper notifies the app
+			c.metrics.countReapNotifyFailure(ctx, notifyErrorReason(err))
+		}
 		logger.Warn().Err(err).AnErr("cause", errors.Unwrap(err)).Msg("disconnect notify HTTP failed")
 		return
 	}
 	if !appclient.IsSuccess(status) {
+		c.metrics.countReapNotifyFailure(ctx, failureReason(status))
 		logger.Warn().Int("status", status).Msg("the app refused the disconnect notification")
 	}
 }
 
 func (c *ClusterSupport) reconcilerLoop(ctx context.Context) {
-	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
-
 	t := time.NewTicker(reconcileInterval)
 	defer t.Stop()
 
@@ -512,10 +554,22 @@ func (c *ClusterSupport) reconcilerLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := c.reconcile(ctx); err != nil && ctx.Err() == nil {
-				logger.Warn().Err(err).Msg("reconciling failed")
-			}
+			c.reconcileOnce(ctx)
 		}
+	}
+}
+
+// reconcileOnce runs a round of reconcile, and records how it went.
+func (c *ClusterSupport) reconcileOnce(ctx context.Context) {
+	start := time.Now()
+	err := c.reconcile(ctx)
+	if ctx.Err() != nil {
+		return // a round cut short by Stop says nothing about how long rounds take
+	}
+	c.metrics.reconcileFinished(ctx, start, err)
+	if err != nil {
+		logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
+		logger.Warn().Err(err).Msg("reconciling failed")
 	}
 }
 
@@ -625,6 +679,7 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 				return fmt.Errorf("register again: %w", err)
 			}
 		}
+		c.metrics.countReconciled(ctx, "registered", len(connIdBatch))
 	}
 	return nil
 }
@@ -641,6 +696,7 @@ func (c *ClusterSupport) removeEntries(ctx context.Context, connIds []string) er
 				return fmt.Errorf("remove entries: %w", err)
 			}
 		}
+		c.metrics.countReconciled(ctx, "removed", len(connIdBatch))
 	}
 	return nil
 }

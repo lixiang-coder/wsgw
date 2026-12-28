@@ -102,6 +102,9 @@ func (s *clusterSupportTestSuite) TestForwardAPush() {
 		return wsgw.CreateID(ctx)
 	}
 
+	newForwards := s.countNew("wsgw.cluster.forwards", "path", "outcome")
+	newPushes := s.countNew("wsgw.push.attempts", "outcome")
+
 	wg := sync.WaitGroup{}
 	var forwarded atomic.Int64
 	for index := 0; index < nrClients; index++ {
@@ -138,6 +141,9 @@ func (s *clusterSupportTestSuite) TestForwardAPush() {
 	}
 	wg.Wait()
 	logger.Info().Int64("forwarded", forwarded.Load()).Msg("forwarding test finished")
+
+	s.Equal(map[string]int64{"/message answered": nrClients}, newForwards())
+	s.Equal(map[string]int64{"forwarded": nrClients, "delivered": nrClients}, newPushes(), "once by the forwarder, and once by the owner")
 }
 
 // TestOwnerKeyRemovedAfterDisconnect: closes the loop on cleanup. The owner key in
@@ -286,8 +292,10 @@ func (s *clusterSupportTestSuite) TestDisconnectViaPeer() {
 	_, err := client.connect(ctx)
 	s.Require().NoError(err)
 	s.mockApp.On(mockapp.MockMethodDisconnected, client.connectionId)
+	newForwards := s.countNew("wsgw.cluster.forwards", "path", "outcome")
 
 	s.Equal(http.StatusNoContent, s.postTo(ctx, s.instanceUrl(forwarderIdx), contract.DisconnectPath, client.connectionId))
+	s.Equal(map[string]int64{"/disconnect answered": 1}, newForwards())
 
 	select {
 	case <-s.mockApp.OnDisconnect(client.connectionId):
@@ -298,8 +306,11 @@ func (s *clusterSupportTestSuite) TestDisconnectViaPeer() {
 
 // TestUnknownConnection: the answers for a connection that no instance has are those of a single gateway.
 func (s *clusterSupportTestSuite) TestUnknownConnection() {
+	newForwards := s.countNew("wsgw.cluster.forwards", "path", "outcome")
+
 	s.Equal(http.StatusGone, s.postTo(s.ctx, s.instanceUrl(0), contract.MessagePath, "unknown"))
 	s.Equal(http.StatusNoContent, s.postTo(s.ctx, s.instanceUrl(0), contract.DisconnectPath, "unknown"))
+	s.Equal(map[string]int64{"/message gone": 1, "/disconnect gone": 1}, newForwards())
 }
 
 // TestPushViaPeerBeforeTheWebSocketIsAccepted: the app may push through any instance as soon as it learns of the

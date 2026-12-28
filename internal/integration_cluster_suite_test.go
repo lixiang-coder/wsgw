@@ -12,6 +12,7 @@ import (
 	wsgw "wsgw/internal"
 	"wsgw/internal/contract"
 	"wsgw/pkgs/logging"
+	"wsgw/test/metricstest"
 	"wsgw/test/mockapp"
 
 	"github.com/alicebob/miniredis/v2"
@@ -32,6 +33,7 @@ type clusterBaseTestSuite struct {
 	cancel          context.CancelFunc
 	mockApp         mockapp.MockApp
 	valkey          *miniredis.Miniredis
+	metrics         metricstest.Metrics // of all instances together, since the suite started
 	connIdGenerator func() contract.ConnectionID
 	nextConnId      contract.ConnectionID
 }
@@ -86,6 +88,7 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 
 	s.startMockApp()
 
+	s.metrics = metricstest.Collect(s.T())
 	s.wsGateways = make([]*wsgw.Server, numClusterInstances)
 	var wg sync.WaitGroup
 	wg.Add(numClusterInstances)
@@ -137,6 +140,21 @@ func (s *clusterBaseTestSuite) TearDownSuite() {
 		s.valkey.Close()
 	}
 	s.cancel()
+}
+
+// countNew returns a function that tells by how much the metric has grown since countNew was called, by the values of the
+// tags. See metricstest.Metrics.ByTag.
+func (s *clusterBaseTestSuite) countNew(name string, tags ...string) func() map[string]int64 {
+	before := s.metrics.ByTag(s.T(), name, tags...)
+	return func() map[string]int64 {
+		grown := map[string]int64{}
+		for tagValues, count := range s.metrics.ByTag(s.T(), name, tags...) {
+			if count != before[tagValues] {
+				grown[tagValues] = count - before[tagValues]
+			}
+		}
+		return grown
+	}
 }
 
 // instanceUrl returns the http base URL of the i-th wsgw instance.

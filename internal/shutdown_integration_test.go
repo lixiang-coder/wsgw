@@ -15,6 +15,7 @@ import (
 	wsgw "wsgw/internal"
 	"wsgw/internal/config"
 	"wsgw/internal/contract"
+	"wsgw/test/metricstest"
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,7 @@ type shutdownFixture struct {
 
 	address string
 	stop    func(context.Context) error
-	metrics metrics
+	metrics metricstest.Metrics
 
 	// asked gets the ids of the connections that the app is asked to accept, before beforeAccepting.
 	asked chan string
@@ -44,7 +45,7 @@ type shutdownFixture struct {
 }
 
 func (f *shutdownFixture) start(t *testing.T) {
-	f.metrics = collectMetrics(t)
+	f.metrics = metricstest.Collect(t)
 	f.asked = make(chan string, 100)
 	f.arrived = make(chan string, 100)
 	f.handled = make(chan string, 100)
@@ -275,7 +276,7 @@ func TestShutdownWaitsForAStalledRelay(t *testing.T) {
 	require.Equal(t, "1", receive(t, f.arrived))
 	// "2" is in the relay buffer: otherwise, closing the WebSocket could discard it.
 	require.Eventually(t, func() bool {
-		return f.metrics.byTag(t, "wsgw.relay.buffer.connections", "fill")["low"] == 1
+		return f.metrics.ByTag(t, "wsgw.relay.buffer.connections", "fill")["low"] == 1
 	}, 2*time.Second, 5*time.Millisecond, "the second message isn't buffered")
 
 	stopped := f.stopInBackground(t, 10*time.Second)

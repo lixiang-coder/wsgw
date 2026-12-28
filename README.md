@@ -181,7 +181,7 @@ To watch:
 - `wsgw_push_duration_seconds`: how long wsgw takes to answer a push, by `status`.
 - `wsgw_send_lock_wait_seconds`: how long pushes wait for the ones ahead of them. It grows before the `429`s start.
 - `wsgw_send_lock_timeouts_total`: the `429`s.
-- `wsgw_push_attempts_total`, by `outcome`: `delivered`, `gone`, `send_lock_timeout`, `shed` (the `503`s), `write_error`, and `canceled` when the backend stopped waiting.
+- `wsgw_push_attempts_total`, by `outcome`: `delivered`, `gone`, `send_lock_timeout`, `shed` (the `503`s), `write_error`, and `canceled` when the backend stopped waiting. With [several instances](#running-several-instances), also `forwarded` when the instance with the connection answered, whatever its answer was, and `forward_failed` when it couldn't be determined or reached.
 - `wsgw_registration_waits_total`: connections a push had to wait for. A benign race. `wsgw_registration_timeouts_total`: connections given up on, because they took too long to establish.
 
 ### Backpressure on client frames
@@ -238,6 +238,25 @@ With `WSGW_VALKEY_URL` set, several wsgw instances can serve one backend, and th
 - Each instance renews a heartbeat in Valkey. When one dies, another notices within about 25 seconds, and sends `POST /ws/disconnected/{id}` for each connection lost. These calls don't carry the headers of the client's connect request, such as `Authorization`: a backend that insists on them won't take the notification.
 - Each instance checks its records in Valkey every 10 seconds, and corrects them if necessary. If Valkey loses its data, a call through another instance can get `410` for a live connection until then.
 - Settings and limits apply per instance.
+
+To watch:
+
+- `wsgw_cluster_dead_owners_total` and `wsgw_cluster_reaped_connections_total`: dead instances found, and their connections cleaned up. An instance that couldn't be cleaned up is counted again when it is found the next time.
+- `wsgw_cluster_reap_notification_failures_total`, by `reason`: lost connections whose end the backend wasn't told of, because it refused the notification (`4xx`, `5xx`, `other`), didn't answer in time (`timeout`) or couldn't be reached (`unreachable`). They aren't notified again.
+- `wsgw_cluster_sweep_duration_seconds`, by `outcome` (`ok` or `error`): how long looking for dead instances and cleaning up after them takes. One instance at a time does it, so sum the count over the instances: if it stops growing, nobody looks for dead instances.
+- `wsgw_cluster_forwards_total`, by `path` (`/message` or `/disconnect`) and `outcome`: calls for connections that the called instance doesn't have.
+  - `answered`: the instance with the connection answered, whatever its answer was.
+  - `gone`: no instance has the connection.
+  - `stale`: the same, but the called instance was still registered as the one that has it. The record is removed.
+  - `lookup_failed`: Valkey couldn't be asked.
+  - `unreachable`: the instance with the connection couldn't be reached, or didn't answer in time.
+  - `canceled`: the backend stopped waiting.
+  - `error`: the call to the other instance couldn't be created.
+- `wsgw_cluster_registration_failures_total`, by `operation` (`register` or `deregister`): connections whose record in Valkey couldn't be written or removed at once.
+- `wsgw_cluster_reconciled_connections_total`, by `correction`: records that the regular check found wrong, and corrected. `registered` when a connection's record was missing or incomplete, `removed` when the connection had already ended. They make up for the failures above. Many `registered` ones without such failures mean that Valkey lost data, or that another instance took this one for dead.
+- `wsgw_cluster_reconcile_duration_seconds`, by `outcome` (`ok` or `error`): how long that check takes. It is given up after 10 seconds.
+- `wsgw_peer_*`: the connection pool to the other instances, with the same metrics as the [pool to the backend](#wsgw_max_idle_app_conns).
+- `valkey_command_duration_seconds` and `valkey_command_errors_total`, and `valkey_dial_*`: the Valkey client.
 
 ## Reference implementations
 

@@ -265,11 +265,18 @@ func pushHandler(ws *wsConnections, maxPushBytes int, clusterSupport *ClusterSup
 			answer, errForward := clusterSupport.forwardPush(requestContext, contract.ConnectionID(connectionIdStr), bodyAsString)
 			if errors.Is(errForward, errOwnerNotFound) {
 				logger.Info().Msg("ws connection not found in cluster")
-				ws.countPush(requestContext, "gone")
+				ws.countPush(requestContext, pushConnectionGone)
 				g.AbortWithStatus(http.StatusGone)
 				return
 			}
-			ws.countPush(requestContext, "forwarded")
+			switch {
+			case errForward == nil:
+				ws.countPush(requestContext, pushForwarded)
+			case requestContext.Err() != nil:
+				ws.countPush(requestContext, pushCanceled)
+			default:
+				ws.countPush(requestContext, pushForwardingFailed)
+			}
 			answerFromOwner(g, answer, errForward)
 			return
 		}
