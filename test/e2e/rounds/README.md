@@ -31,7 +31,7 @@ A difference counts if it shows up in every block, and is larger than the one be
 
 ## On EKS
 
-What this is for, and the plan: [run-e2e-tests-on-eks.md](../../../docs/issues/run-e2e-tests-on-eks.md). Create the cluster and
+What this is for, and the plan: [run-e2e-tests-on-eks.md](../../../doc/design/notes/run-e2e-tests-on-eks.md). Create the cluster and
 deploy both versions as in [its README](../deploy/aws/eks/README.md). Then, in this repo:
 
 ```

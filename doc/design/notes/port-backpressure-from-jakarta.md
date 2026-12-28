@@ -2,8 +2,8 @@
 
 **Done on 2026-12-22**: all four stages (see [Progress](#progress)), with the decisions taken on 2026-12-21 (see
 [Decisions](#decisions)). Drafted on 2026-12-20 for a new session, from a comparison of the two gateways made while
-working on `wsgw-jakarta`. What is left over, the [cross test](#afterwards-the-cross-test) included, is listed in
-[the index](../README.md).
+working on `wsgw-jakarta`. What was left over is in GitHub issues: [#20](https://github.com/pdkovacs/wsgw/issues/20) and
+[#22](https://github.com/pdkovacs/wsgw/issues/22). The [cross test](#afterwards-the-cross-test) was dropped.
 
 ## Why
 
@@ -229,7 +229,8 @@ app pushes before it answers the connect.
   estimate.
 
 Not ported: the gateway's own `WWW-Authenticate: Basic realm="wsgw"` on a 401 (section 2.4.1's signal table). It isn't
-backpressure, and a Basic challenge could be wrong for backends with other schemes. To be decided on its own.
+backpressure, and a Basic challenge could be wrong for backends with other schemes. To be decided on its own:
+[#22](https://github.com/pdkovacs/wsgw/issues/22).
 
 As in Java, the app's own 429 or 503 to a connect becomes a 502, and its `Retry-After` is lost.
 
@@ -263,6 +264,9 @@ with the default size. Java's queue allocates nothing until frames wait.
 Not ported: the relay timeout header, which Java only plans.
 
 ## Afterwards: the cross test
+
+**Dropped on 2026-12-28, never run.** It was meant to help find the cause of the performance difference between the Go
+and the Java gateway, which has been found in the meantime. The original plan:
 
 Both gateways read `WSGW_SERVER_PORT` and `WSGW_APP_BASE_URL`, and both e2e setups find their gateway as the service
 `wsgw` in their own namespace (`wsgw-e2e`, `wsgw-jakarta`). Swapping the image of the deployment `wsgw` should be enough.
