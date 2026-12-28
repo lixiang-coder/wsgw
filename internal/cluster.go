@@ -233,7 +233,8 @@ func (c *ClusterSupport) registerConnection(ctx context.Context, connId contract
 		c.client.B().Sadd().Key(keyConnsByOwner + c.myId).Member(string(connId)).Build(),
 		c.client.B().Exec().Build(),
 	}
-	for _, resp := range c.client.DoMulti(ctx, cmds...) {
+	resps := c.client.DoMulti(ctx, cmds...)
+	for _, resp := range resps {
 		if err := resp.Error(); err != nil {
 			logger.Error().Err(err).Msg("registerConnection failed")
 			return fmt.Errorf("registerConnection: %w", err)
@@ -260,7 +261,8 @@ func (c *ClusterSupport) deregisterConnection(ctx context.Context, connId contra
 		c.client.B().Srem().Key(keyConnsByOwner + c.myId).Member(string(connId)).Build(),
 		c.client.B().Exec().Build(),
 	}
-	for _, resp := range c.client.DoMulti(ctx, cmds...) {
+	resps := c.client.DoMulti(ctx, cmds...)
+	for _, resp := range resps {
 		if err := resp.Error(); err != nil {
 			logger.Error().Err(err).Msg("deregisterConnection failed")
 			return fmt.Errorf("deregisterConnection: %w", err)
@@ -617,7 +619,8 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 		for _, connId := range connIdBatch {
 			persistOwners = persistOwners.KeyValue(keyOwner+connId, c.myId)
 		}
-		for _, resp := range c.client.DoMulti(ctx, persistOwners.Build(), persistMine) {
+		resps := c.client.DoMulti(ctx, persistOwners.Build(), persistMine)
+		for _, resp := range resps {
 			if err := resp.Error(); err != nil {
 				return fmt.Errorf("register again: %w", err)
 			}
@@ -629,10 +632,11 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 // removeEntries deletes the entries of the connections, which are registered for this instance.
 func (c *ClusterSupport) removeEntries(ctx context.Context, connIds []string) error {
 	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
-		for _, resp := range c.client.DoMulti(ctx,
+		resps := c.client.DoMulti(ctx,
 			c.client.B().Del().Key(ownerKeys(connIdBatch)...).Build(),
 			c.client.B().Srem().Key(keyConnsByOwner+c.myId).Member(connIdBatch...).Build(),
-		) {
+		)
+		for _, resp := range resps {
 			if err := resp.Error(); err != nil {
 				return fmt.Errorf("remove entries: %w", err)
 			}
