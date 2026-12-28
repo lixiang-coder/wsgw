@@ -53,16 +53,9 @@ const (
 	keySweepLock    = keyPrefix + "sweeper:lock"
 )
 
-// Tunables. Heartbeat TTL is 3× the heartbeat interval so a single missed write doesn't
-// trip the sweeper. Sweeper interval is independent of heartbeat — it sets the upper
-// bound on how quickly we discover a dead instance after its heartbeat has expired.
+// The intervals of the loops are settings: see config.ClusterSettings.
 const (
-	heartbeatInterval = 5 * time.Second
-	heartbeatTTL      = 15 * time.Second
-	sweepInterval     = 10 * time.Second
-	sweepLockTTL      = 30 * time.Second
-	// reconcileInterval bounds how long a wrong registration in Valkey can last. See reconcile.
-	reconcileInterval = 10 * time.Second
+	sweepLockTTL = 30 * time.Second
 	// reconcileBatchSize is how many connections one Valkey command of reconcile is about, at most.
 	reconcileBatchSize = 500
 	// valkeyTimeout bounds the Valkey commands that a client or the app waits for.
@@ -92,6 +85,7 @@ type ClusterSupport struct {
 	peerClient *http.Client
 	// peerAnswerTimeout is how long the owner has to answer a forwarded request.
 	peerAnswerTimeout time.Duration
+	settings          config.ClusterSettings
 	metrics           clusterMetrics
 
 	// myConns are the connections that should be registered in Valkey for this instance. A connection is here from just
@@ -165,6 +159,7 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 		// Not shorter than what a push can take at the owner. Otherwise, the app could be told that a push failed, which
 		// is delivered later.
 		peerAnswerTimeout: conf.Push.RegistrationWaitTimeout + conf.Push.SendLockTimeout + defaultClientWriteTimeout + peerAnswerMargin,
+		settings:          conf.Cluster,
 		metrics:           newClusterMetrics(),
 		myConns:           make(map[contract.ConnectionID]struct{}),
 		stopLoops:         func() {},
@@ -376,7 +371,7 @@ func (c *ClusterSupport) lookUpOwner(ctx context.Context, connId contract.Connec
 func (c *ClusterSupport) heartbeatLoop(ctx context.Context) {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.heartbeat").Logger()
 
-	t := time.NewTicker(heartbeatInterval)
+	t := time.NewTicker(c.settings.HeartbeatInterval)
 	defer t.Stop()
 
 	for {
@@ -395,14 +390,14 @@ func (c *ClusterSupport) writeHeartbeat(ctx context.Context) error {
 	cmd := c.client.B().Set().
 		Key(keyHeartbeat + c.myId).
 		Value(strconv.FormatInt(time.Now().Unix(), 10)).
-		ExSeconds(int64(heartbeatTTL.Seconds())).
+		PxMilliseconds(c.settings.HeartbeatTTL.Milliseconds()).
 		Build()
 	return c.client.Do(ctx, cmd).Error()
 }
 
 func (c *ClusterSupport) sweeperLoop(ctx context.Context) {
 
-	t := time.NewTicker(sweepInterval)
+	t := time.NewTicker(c.settings.SweepInterval)
 	defer t.Stop()
 
 	for {
@@ -546,7 +541,7 @@ func (c *ClusterSupport) notifyDisconnected(ctx context.Context, connId contract
 }
 
 func (c *ClusterSupport) reconcilerLoop(ctx context.Context) {
-	t := time.NewTicker(reconcileInterval)
+	t := time.NewTicker(c.settings.ReconcileInterval)
 	defer t.Stop()
 
 	for {
@@ -579,7 +574,7 @@ func (c *ClusterSupport) reconcileOnce(ctx context.Context) {
 //   - It registers the connections again whose entries are missing, because the registration failed, Valkey lost its
 //     data, or a peer took this instance for dead.
 func (c *ClusterSupport) reconcile(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, reconcileInterval)
+	ctx, cancel := context.WithTimeout(ctx, c.settings.ReconcileInterval)
 	defer cancel()
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
 

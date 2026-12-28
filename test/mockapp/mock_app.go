@@ -252,7 +252,9 @@ func (m *mockApplication) createMockAppRequestHandler() (http.Handler, error) {
 		g.Status(successStatus(g))
 	})
 
-	ws.POST(fmt.Sprintf("%s/:%s", contract.DisconnectedPath, connIdParam), func(g *gin.Context) {
+	// Not in the authorized group: the notification about a connection of a dead gateway comes without the headers of the
+	// client's connect request.
+	rootEngine.POST(fmt.Sprintf("/ws%s/:%s", contract.DisconnectedPath, connIdParam), func(g *gin.Context) {
 		logger := zerolog.Ctx(g.Request.Context()).With().Logger()
 		res := g
 

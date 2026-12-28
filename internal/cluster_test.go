@@ -33,6 +33,7 @@ func newTestInstance(t *testing.T, store *miniredis.Miniredis, addr string, app 
 		ValkeyURL:       "redis://" + store.Addr(),
 		MaxIdleAppConns: 1,
 		Push:            testSettings,
+		Cluster:         config.DefaultClusterSettings,
 	}, app)
 	t.Cleanup(cluster.client.Close)
 	return cluster
@@ -253,6 +254,43 @@ func TestSweeperBacksOutWhileAnotherInstanceIsSweeping(t *testing.T) {
 	require.Empty(t, metrics.ByTag(t, "wsgw.cluster.sweep.duration", "outcome"))
 }
 
+// Every live instance has a sweeper. Whichever gets the lock, the app is notified once about each connection.
+func TestDeadOwnerIsReapedOnceWhenSeveralInstancesSweep(t *testing.T) {
+	var notified []string
+	var notifiedMux sync.Mutex
+	app := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		notifiedMux.Lock()
+		defer notifiedMux.Unlock()
+		notified = append(notified, r.URL.Path)
+	}))
+	defer app.Close()
+	metrics := metricstest.Collect(t)
+	store := miniredis.RunT(t)
+	var expected []string
+	for i := range 20 {
+		connId := fmt.Sprintf("c%d", i)
+		registerFor(t, store, "dead:1/run1", connId)
+		expected = append(expected, "/ws/disconnected/"+connId)
+	}
+
+	var sweepers sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 5 {
+		sweeping := newTestInstance(t, store, fmt.Sprintf("sweeping:%d", i), appclient.New(app.URL, app.Client()))
+		sweepers.Go(func() {
+			<-start
+			sweeping.sweepOnce(context.Background())
+		})
+	}
+	close(start)
+	sweepers.Wait()
+
+	require.ElementsMatch(t, expected, notified)
+	require.Empty(t, store.Keys(), "neither entries nor the lock are left")
+	require.Equal(t, int64(1), metrics.Count(t, "wsgw.cluster.dead_owners"))
+	require.Equal(t, int64(len(expected)), metrics.Count(t, "wsgw.cluster.reaped_connections"))
+}
+
 // A crashed instance that is back at the same address is another owner: its heartbeat doesn't keep the connections of
 // the previous run alive.
 func TestSweeperReapsThePreviousRun(t *testing.T) {
@@ -269,7 +307,7 @@ func TestSweeperReapsThePreviousRun(t *testing.T) {
 
 	metrics := metricstest.Collect(t)
 	restarted := newTestInstance(t, store, "me:1", appclient.New(app.URL, app.Client()))
-	store.FastForward(heartbeatTTL)
+	store.FastForward(config.DefaultClusterSettings.HeartbeatTTL)
 	require.NoError(t, restarted.writeHeartbeat(ctx))
 	require.NoError(t, restarted.registerConnection(ctx, "c2"))
 

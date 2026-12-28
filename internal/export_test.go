@@ -16,4 +16,7 @@ func NewHandler(configuration config.Config, httpClient *http.Client, createConn
 	return handler
 }
 
+// RunGatewayEnvVar is for starting the test binary as a gateway. See TestMain.
+const RunGatewayEnvVar = runGatewayEnvVar
+
 func (s *Server) Stop(ctx context.Context) error { return s.stop(ctx) }

@@ -51,7 +51,7 @@ func newClusterMetrics() clusterMetrics {
 	reconcileDuration, err := otel.Meter(config.OtelScope).Float64Histogram("wsgw.cluster.reconcile.duration",
 		metric.WithDescription("How long it takes to compare this instance's registrations in Valkey with its connections, and to correct them, by outcome"),
 		metric.WithUnit("s"),
-		metric.WithExplicitBucketBoundaries(pushDurationBuckets...)) // up to 10 s, as reconcileInterval
+		metric.WithExplicitBucketBoundaries(pushDurationBuckets...)) // up to 10 s, as the default ReconcileInterval
 	if err != nil {
 		panic(err)
 	}

@@ -24,6 +24,7 @@ type Config struct {
 	Push                 PushSettings
 	Connect              ConnectSettings
 	Relay                RelaySettings
+	Cluster              ClusterSettings
 	AckNewConnWithConnId bool
 	LoadBalancerAddress  string // TODO: remove this
 	// InstanceAddr is the host:port other cluster members use to reach this instance
@@ -126,6 +127,27 @@ var DefaultRelaySettings = RelaySettings{
 	RelayRetryBudgetWindow:     30 * time.Second,
 }
 
+// ClusterSettings are how often the instances of a cluster check on each other, and on their own records in Valkey.
+type ClusterSettings struct {
+	// HeartbeatInterval is how often an instance renews its heartbeat.
+	HeartbeatInterval time.Duration
+	// HeartbeatTTL is how long after its last heartbeat an instance is taken for dead. It has to be longer than
+	// HeartbeatInterval: several times as long, so that a missed heartbeat or two don't matter.
+	HeartbeatTTL time.Duration
+	// SweepInterval is how often an instance looks for dead ones. Together with HeartbeatTTL, it sets how long it takes
+	// at most to notice that an instance has died.
+	SweepInterval time.Duration
+	// ReconcileInterval bounds how long a wrong registration in Valkey can last.
+	ReconcileInterval time.Duration
+}
+
+var DefaultClusterSettings = ClusterSettings{
+	HeartbeatInterval: 5 * time.Second,
+	HeartbeatTTL:      15 * time.Second,
+	SweepInterval:     10 * time.Second,
+	ReconcileInterval: 10 * time.Second,
+}
+
 // DefaultPushSettings are wsgw-jakarta's defaults.
 var DefaultPushSettings = PushSettings{
 	RegistrationWaitTimeout:          10 * time.Second,
@@ -162,6 +184,7 @@ func GetConfig(args []string) Config {
 		Push:                  readPushSettings(k),
 		Connect:               readConnectSettings(k),
 		Relay:                 readRelaySettings(k),
+		Cluster:               readClusterSettings(k),
 		AckNewConnWithConnId:  k.Bool("ACK_NEW_CONN_WITH_CONN_ID"),
 		LoadBalancerAddress:   k.String("LOAD_BALANCER_ADDRESS"),
 		InstanceAddr:          k.String("INSTANCE_ADDR"),
@@ -237,6 +260,20 @@ func readRelaySettings(k *koanf.Koanf) RelaySettings {
 		RelayRetryBudget:           floatBetween0And1(k, "RELAY_RETRY_BUDGET", DefaultRelaySettings.RelayRetryBudget),
 		RelayRetryBudgetWindow:     positiveDuration(k, "RELAY_RETRY_BUDGET_WINDOW", DefaultRelaySettings.RelayRetryBudgetWindow),
 	}
+}
+
+func readClusterSettings(k *koanf.Koanf) ClusterSettings {
+	settings := ClusterSettings{
+		HeartbeatInterval: positiveDuration(k, "HEARTBEAT_INTERVAL", DefaultClusterSettings.HeartbeatInterval),
+		HeartbeatTTL:      positiveDuration(k, "HEARTBEAT_TTL", DefaultClusterSettings.HeartbeatTTL),
+		SweepInterval:     positiveDuration(k, "SWEEP_INTERVAL", DefaultClusterSettings.SweepInterval),
+		ReconcileInterval: positiveDuration(k, "RECONCILE_INTERVAL", DefaultClusterSettings.ReconcileInterval),
+	}
+	if settings.HeartbeatTTL <= settings.HeartbeatInterval {
+		// The other instances would take this one for dead between two heartbeats.
+		panic(fmt.Sprintf("%[1]sHEARTBEAT_TTL (%[2]s) must be longer than %[1]sHEARTBEAT_INTERVAL (%[3]s)", envNamePrefix, settings.HeartbeatTTL, settings.HeartbeatInterval))
+	}
+	return settings
 }
 
 // positiveDuration returns the setting's value, or defaultValue if it isn't set. The value is an ISO-8601 duration, as
