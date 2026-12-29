@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -80,6 +81,7 @@ const valkeyServerExecutable = "valkey-server"
 // resumed, it executes the commands that it got in the meantime.
 type realValkey struct {
 	process *exec.Cmd
+	exited  chan struct{} // closed when the process has ended
 	addr    string
 	client  valkey.Client
 	dir     string
@@ -92,29 +94,73 @@ func requireValkeyServer(t *testing.T) {
 	}
 }
 
+// startRealValkey starts a valkey-server on a free port. Another program can take the port before the server does, so it
+// may need more than one attempt.
 func startRealValkey() valkeyServer {
-	dir, err := os.MkdirTemp("", "wsgw-valkey-")
-	if err != nil {
-		panic(err)
-	}
-	port := freePort()
-	process := exec.Command(valkeyServerExecutable, "--bind", "127.0.0.1", "--port", fmt.Sprint(port), "--save", "", "--appendonly", "no", "--dir", dir)
-	if err := process.Start(); err != nil {
-		panic(fmt.Sprintf("%s start: %v", valkeyServerExecutable, err))
-	}
-	v := &realValkey{process: process, addr: fmt.Sprintf("127.0.0.1:%d", port), dir: dir}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		v.client, err = valkey.NewClient(valkey.ClientOption{InitAddress: []string{v.addr}, DisableCache: true, ForceSingleClient: true})
-		if err == nil {
+	const attempts = 5
+	var err error
+	for range attempts {
+		var v *realValkey
+		if v, err = tryStartRealValkey(freePort()); err == nil {
 			return v
 		}
-		if time.Now().After(deadline) {
-			_ = process.Process.Kill()
-			panic(fmt.Sprintf("%s isn't available: %v", valkeyServerExecutable, err))
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
+	panic(fmt.Sprintf("%s start: %v", valkeyServerExecutable, err))
+}
+
+// tryStartRealValkey returns an error if the server doesn't get the port, or doesn't become available.
+func tryStartRealValkey(port int) (*realValkey, error) {
+	dir, err := os.MkdirTemp("", "wsgw-valkey-")
+	if err != nil {
+		return nil, err
+	}
+	process := exec.Command(valkeyServerExecutable, "--bind", "127.0.0.1", "--port", fmt.Sprint(port), "--save", "", "--appendonly", "no", "--dir", dir)
+	if err := process.Start(); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	v := &realValkey{process: process, exited: make(chan struct{}), addr: fmt.Sprintf("127.0.0.1:%d", port), dir: dir}
+	go func() {
+		_ = process.Wait()
+		close(v.exited)
+	}()
+	if err := v.connect(); err != nil {
+		v.Close()
+		return nil, err
+	}
+	return v, nil
+}
+
+// connect waits until the server is available. It returns an error if the server has exited, or if it is another one that
+// answers at the address: the tests must not touch the data of a server that isn't theirs.
+func (v *realValkey) connect() error {
+	deadline := time.After(10 * time.Second)
+	for {
+		client, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{v.addr}, DisableCache: true, ForceSingleClient: true})
+		if err == nil {
+			v.client = client
+			return v.requireOwnProcess()
+		}
+		select {
+		case <-v.exited:
+			return fmt.Errorf("the server at %s has exited: %s", v.addr, v.process.ProcessState)
+		case <-deadline:
+			return fmt.Errorf("the server at %s isn't available: %w", v.addr, err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// requireOwnProcess returns an error if the server that the client is connected to isn't the process that we started.
+func (v *realValkey) requireOwnProcess() error {
+	info, err := v.client.Do(context.Background(), v.client.B().Info().Section("server").Build()).ToString()
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(info, fmt.Sprintf("\nprocess_id:%d\r\n", v.process.Process.Pid)) {
+		return fmt.Errorf("another server answers at %s", v.addr)
+	}
+	return nil
 }
 
 func (v *realValkey) Addr() string { return v.addr }
@@ -149,7 +195,9 @@ func (v *realValkey) signal(signal syscall.Signal) {
 
 func (v *realValkey) Close() {
 	_ = v.process.Process.Kill()
-	_ = v.process.Wait()
-	v.client.Close()
+	<-v.exited
+	if v.client != nil {
+		v.client.Close()
+	}
 	_ = os.RemoveAll(v.dir)
 }
