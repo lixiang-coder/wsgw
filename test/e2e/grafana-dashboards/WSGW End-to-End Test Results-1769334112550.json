@@ -962,8 +962,8 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(wsgw_cluster_dead_owners_total{service_namespace=\"bitkit/wsgw\"})",
-          "legendFormat": "dead instances",
+          "expr": "sum(wsgw_cluster_reaped_owners_total{service_namespace=\"bitkit/wsgw\"})",
+          "legendFormat": "reaped instances",
           "range": true,
           "refId": "A"
         },
@@ -977,20 +977,9 @@
           "legendFormat": "reaped connections",
           "range": true,
           "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "sum by(reason) (wsgw_cluster_reap_notification_failures_total{service_namespace=\"bitkit/wsgw\"})",
-          "legendFormat": "failed notifications: {{reason}}",
-          "range": true,
-          "refId": "C"
         }
       ],
-      "title": "Dead instances and their connections",
+      "title": "Reaped instances and connections",
       "type": "timeseries"
     },
     {
@@ -998,7 +987,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "How long sweeps take (P99), and how many there are. The count is about 0.1/s if the sweeper works.",
+      "description": "How long sweeps take (P99), and how many there are. The instances take turns, so the count is about 0.1/s for all of them together.",
       "fieldConfig": {
         "defaults": {
           "color": {

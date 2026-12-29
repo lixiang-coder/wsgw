@@ -134,8 +134,8 @@ type ClusterSettings struct {
 	// HeartbeatTTL is how long after its last heartbeat an instance is taken for dead. It has to be longer than
 	// HeartbeatInterval: several times as long, so that a missed heartbeat or two don't matter.
 	HeartbeatTTL time.Duration
-	// SweepInterval is how often an instance looks for dead ones. Together with HeartbeatTTL, it sets how long it takes
-	// at most to notice that an instance has died.
+	// SweepInterval is how often the instances look for dead ones, taking turns. Together with HeartbeatTTL, it sets how
+	// long it takes at most to notice that an instance has died.
 	SweepInterval time.Duration
 	// ReconcileInterval bounds how long a wrong registration in Valkey can last.
 	ReconcileInterval time.Duration

@@ -67,7 +67,7 @@ The backend must serve three endpoints under whatever base URL is configured via
 |---|---|---|
 | `GET`  | `/ws/connect/{connectionId}` | Authenticate a new connection. Return any `2xx` to accept, `401` to reject. Anything else makes wsgw answer the client with `502`. The original client headers (including `Authorization`) are passed through. |
 | `POST` | `/ws/message/{connectionId}` | Receive a frame the client sent. Return any `2xx` to acknowledge. Anything else is logged and counted, and the frame is lost: the client isn't told. If there is no answer within `WSGW_RELAY_RESPONSE_TIMEOUT`, wsgw sends the frame again, so the backend must tolerate duplicates. See [Backpressure on client frames](#backpressure-on-client-frames). |
-| `POST` | `/ws/disconnected/{connectionId}` | Notification that a client disconnected. It comes after the frames that the client sent before. Best-effort: it is sent again after a timeout, as a frame is, so it can arrive twice, or not at all. A status other than `2xx` is logged and counted, but not acted on. |
+| `POST` | `/ws/disconnected/{connectionId}` | Notification that a client disconnected. It comes after the frames that the client sent before. Best-effort: it is sent again after a timeout, as a frame is, so it can arrive twice, or not at all, e.g. because wsgw crashed: see [Lost connections](#lost-connections). A status other than `2xx` is logged and counted, but not acted on. |
 
 ### Headers and protocol notes
 
@@ -113,7 +113,7 @@ All configuration is via environment variables, prefixed `WSGW_`.
 | `WSGW_INSTANCE_PROTOCOL` | `http` | The protocol the instances use between them. |
 | `WSGW_HEARTBEAT_INTERVAL` | `PT5S` | How often an instance renews its heartbeat in Valkey. |
 | `WSGW_HEARTBEAT_TTL` | `PT15S` | How long after its last heartbeat an instance is taken for dead. Must be longer than `WSGW_HEARTBEAT_INTERVAL`: make it several times as long, so that a missed heartbeat doesn't matter. |
-| `WSGW_SWEEP_INTERVAL` | `PT10S` | How often an instance looks for dead ones. |
+| `WSGW_SWEEP_INTERVAL` | `PT10S` | How often the instances look for dead ones. They take turns: one of them does it per interval. |
 | `WSGW_RECONCILE_INTERVAL` | `PT10S` | How often an instance checks its records in Valkey. |
 | `WSGW_OTLP_ENDPOINT` | `""` | OTLP/HTTP exporter endpoint for traces & metrics. Empty disables OTel export. |
 | `WSGW_OTLP_SERVICE_NAMESPACE` | `""` | OTel `service.namespace` resource attribute. |
@@ -233,21 +233,29 @@ On SIGTERM (or SIGINT, SIGHUP, SIGQUIT), wsgw takes no new connections, and clos
 - **A client that has stopped reading** may not get the `1001`. If a message is still being written to it, wsgw waits 5 seconds, and then drops the connection. The push gets `502`.
 - **Kubernetes** kills the process 30 seconds after the signal by default. wsgw needs up to about 6 seconds on top of `WSGW_SHUTDOWN_TIMEOUT`, mostly to send the last metrics and traces. If you raise the setting, raise `terminationGracePeriodSeconds`, too.
 
+### Lost connections
+
+`POST /ws/disconnected/{id}` tells the backend that a connection has ended, but the backend can't rely on it alone. **When a wsgw instance crashes, nobody sends the notifications for its connections**, whether other instances are running or not. The backend learns about them from the answers to its pushes:
+
+- **`410` is final:** the backend should forget the connection. Sending the push again can't help. The client gets a new connection id when it connects again.
+- **`502` isn't:** the message wasn't confirmed, and may or may not have arrived. The backend should keep the connection, and may push again. If the connection is really gone, a later push gets `410`.
+
+A backend that has to know about lost connections without pushing to them, e.g. to show who is online, needs a mechanism of its own, such as an expiry that the client's messages renew.
+
 ### Running several instances
 
 With `WSGW_VALKEY_URL` set, several wsgw instances can serve one backend, and the backend can call any of them:
 
 - Each instance records in Valkey which connections it has. An instance that gets a `POST /message/{id}` or `POST /disconnect/{id}` for another one's connection forwards it there, and passes on the answer.
 - `502` can then also mean that the instance with the connection couldn't be reached. `500` can mean that Valkey couldn't.
-- Each instance renews a heartbeat in Valkey. When one dies, another notices within about 25 seconds (`WSGW_HEARTBEAT_TTL` + `WSGW_SWEEP_INTERVAL`), and sends `POST /ws/disconnected/{id}` for each connection lost. These calls don't carry the headers of the client's connect request, such as `Authorization`: a backend that insists on them won't take the notification.
+- Each instance renews a heartbeat in Valkey. When one dies, another notices within about 25 seconds (`WSGW_HEARTBEAT_TTL` + `WSGW_SWEEP_INTERVAL`), and removes the records of its connections. Until then, a call for one of them gets `502`, and from then on `410`. The backend isn't notified: see [Lost connections](#lost-connections).
 - Each instance checks its records in Valkey every 10 seconds (`WSGW_RECONCILE_INTERVAL`), and corrects them if necessary. If Valkey loses its data, a call through another instance can get `410` for a live connection until then.
 - Settings and limits apply per instance.
 
 To watch:
 
-- `wsgw_cluster_dead_owners_total` and `wsgw_cluster_reaped_connections_total`: dead instances found, and their connections cleaned up. An instance that couldn't be cleaned up is counted again when it is found the next time.
-- `wsgw_cluster_reap_notification_failures_total`, by `reason`: lost connections whose end the backend wasn't told of, because it refused the notification (`4xx`, `5xx`, `other`), didn't answer in time (`timeout`) or couldn't be reached (`unreachable`). They aren't notified again.
-- `wsgw_cluster_sweep_duration_seconds`, by `outcome` (`ok` or `error`): how long looking for dead instances and cleaning up after them takes. One instance at a time does it, so sum the count over the instances: if it stops growing, nobody looks for dead instances.
+- `wsgw_cluster_reaped_owners_total` and `wsgw_cluster_reaped_connections_total`: dead instances whose records have been removed, and the connections they had.
+- `wsgw_cluster_sweep_duration_seconds`, by `outcome` (`ok` or `error`): how long a sweep takes, i.e. looking for dead instances and removing their records. The instances take turns: one of them sweeps per `WSGW_SWEEP_INTERVAL`, and gives up a sweep that takes longer than 90% of that. The sum of `wsgw_cluster_sweep_duration_seconds_count` over all instances must therefore keep growing, but that of a single instance needn't. While Valkey is unavailable, each instance counts an `error` per interval.
 - `wsgw_cluster_forwards_total`, by `path` (`/message` or `/disconnect`) and `outcome`: calls for connections that the called instance doesn't have.
   - `answered`: the instance with the connection answered, whatever its answer was.
   - `gone`: no instance has the connection.

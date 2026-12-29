@@ -50,15 +50,6 @@ func TestMiniredisAcceptsClusterCommands(t *testing.T) {
 		}
 	}
 
-	// EVAL like releaseSweepLock.
-	const script = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
-	if err := c.Do(ctx, c.B().Set().Key("lock").Value("me").Build()).Error(); err != nil {
-		t.Fatalf("SET lock: %v", err)
-	}
-	if err := c.Do(ctx, c.B().Eval().Script(script).Numkeys(1).Key("lock").Arg("me").Build()).Error(); err != nil {
-		t.Fatalf("EVAL: %v", err)
-	}
-
 	// SCAN like sweeper.
 	if _, err := c.Do(ctx, c.B().Scan().Cursor(0).Match("conns:*").Count(100).Build()).AsScanEntry(); err != nil {
 		t.Fatalf("SCAN: %v", err)

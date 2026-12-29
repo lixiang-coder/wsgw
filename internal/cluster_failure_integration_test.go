@@ -144,12 +144,15 @@ func (s *clusterFailureTestSuite) timesNotified(client *Client) int {
 	return len(s.mockApp.GetCalls(client.connectionId))
 }
 
-// awaitReaped waits until the entries of the clients of a dead instance have been removed.
-func (s *clusterFailureTestSuite) awaitReaped(ownerId string, clients ...*Client) {
+// requireReaped waits until the entries of a dead instance's connections have been removed, and checks what the app sees
+// from then on: a push to one of these connections through the instance at liveAddr gets 410, and there is no
+// notification. The clients are the ones that had the connections.
+func (s *clusterFailureTestSuite) requireReaped(ownerId string, liveAddr string, clients ...*Client) {
 	s.eventually(func() bool { return !s.valkey.Exists("wsgw:connections:" + ownerId) }, "the dead instance hasn't been reaped")
 	for _, client := range clients {
 		s.False(s.valkey.Exists(ownerKey(client)))
-		s.Equal(1, s.timesNotified(client), "the app is to be notified once")
+		s.Equal(http.StatusGone, s.push(liveAddr, client))
+		s.Zero(s.timesNotified(client), "a dead instance's connections end without a notification")
 	}
 }
 
@@ -164,15 +167,14 @@ func (s *clusterFailureTestSuite) TestConnectionsOfADeadInstanceAreReaped() {
 	ownerId, err := s.valkey.Get(ownerKey(lost[0]))
 	s.Require().NoError(err)
 	s.Equal(http.StatusNoContent, s.push(survivor, lost[0]))
-	newDeadOwners := s.countNew("wsgw.cluster.dead_owners")
+	newReapedOwners := s.countNew("wsgw.cluster.reaped_owners")
 	newReaped := s.countNew("wsgw.cluster.reaped_connections")
 
 	dying.kill()
 
-	s.awaitReaped(ownerId, lost...)
-	s.Equal(map[string]int64{"": 1}, newDeadOwners())
-	s.Equal(map[string]int64{"": 5}, newReaped())
-	s.Equal(http.StatusGone, s.push(survivor, lost[0]))
+	s.requireReaped(ownerId, survivor, lost...)
+	s.eventually(func() bool { return newReapedOwners()[""] == 1 }, "the dead instance hasn't been counted")
+	s.eventually(func() bool { return newReaped()[""] == 5 }, "the reaped connections haven't been counted")
 	s.Zero(s.timesNotified(staying))
 	s.Equal(http.StatusNoContent, s.push(s.instanceAddrs[1], staying))
 }
@@ -188,12 +190,11 @@ func (s *clusterFailureTestSuite) TestConnectionsOfACrashedInstanceAreReapedWhen
 	restarted := s.startMortalInstance(crashing.addr)
 	client := s.connectTo(restarted.addr)
 
-	s.awaitReaped(ownerId, lost)
+	s.requireReaped(ownerId, restarted.addr, lost)
 	newOwnerId, err := s.valkey.Get(ownerKey(client))
 	s.Require().NoError(err)
 	s.NotEqual(ownerId, newOwnerId)
 	s.True(strings.HasPrefix(newOwnerId, restarted.addr+"/"))
-	s.Equal(http.StatusGone, s.push(restarted.addr, lost))
 	s.Equal(http.StatusNoContent, s.push(s.instanceAddrs[0], client))
 	s.Zero(s.timesNotified(client))
 }
