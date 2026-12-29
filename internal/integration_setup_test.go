@@ -25,6 +25,7 @@ func defaultConfiguration(appBaseUrl string) config.Config {
 		Push:                 config.DefaultPushSettings,
 		Connect:              config.DefaultConnectSettings,
 		Relay:                config.DefaultRelaySettings,
+		Cluster:              config.DefaultClusterSettings,
 		AckNewConnWithConnId: true,
 	}
 }

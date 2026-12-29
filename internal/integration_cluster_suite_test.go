@@ -3,19 +3,20 @@ package wsgw_test
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"sync"
+	"sync/atomic"
 	wsgw "wsgw/internal"
+	"wsgw/internal/config"
 	"wsgw/internal/contract"
 	"wsgw/pkgs/logging"
 	"wsgw/test/metricstest"
 	"wsgw/test/mockapp"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 )
@@ -32,14 +33,35 @@ type clusterBaseTestSuite struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mockApp         mockapp.MockApp
-	valkey          *miniredis.Miniredis
+	startValkey     func() valkeyServer
+	valkey          valkeyServer
+	settings        config.ClusterSettings
 	metrics         metricstest.Metrics // of all instances together, since the suite started
 	connIdGenerator func() contract.ConnectionID
 	nextConnId      contract.ConnectionID
 }
 
-func NewClusterBaseTestSuite(ctx context.Context) *clusterBaseTestSuite {
-	return &clusterBaseTestSuite{ctx: ctx}
+func NewClusterBaseTestSuite(ctx context.Context, startValkey func() valkeyServer, settings config.ClusterSettings) *clusterBaseTestSuite {
+	return &clusterBaseTestSuite{ctx: ctx, startValkey: startValkey, settings: settings}
+}
+
+// lastPort is the last port that freePort has tried. It starts at random, so that test runs in parallel don't compete.
+var lastPort atomic.Int32
+
+func init() { lastPort.Store(20000 + rand.Int32N(10000)) }
+
+// freePort returns a port that nobody listens on. It is only bound later, so it is taken from below the range that the
+// system assigns ports from (32768 and above on Linux): otherwise, an outgoing connection could get it first.
+func freePort() int {
+	for range 1000 {
+		port := int(lastPort.Add(1))
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			l.Close()
+			return port
+		}
+	}
+	panic("no free port found")
 }
 
 func (s *clusterBaseTestSuite) startMockApp() {
@@ -59,26 +81,12 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 	s.ctx = logger.WithContext(ctx)
 	logger.Info().Msg("BEGIN cluster suite setup")
 
-	v, err := miniredis.Run()
-	if err != nil {
-		panic(fmt.Sprintf("miniredis start: %v", err))
-	}
-	s.valkey = v
+	s.valkey = s.startValkey()
 
 	// Pre-allocate ports so each instance knows its own InstanceAddr before binding.
-	// We open a listener on :0, read the port, then close it — wsgw rebinds in a
-	// separate Listen call. The race window between close and rebind is tiny; if it
-	// ever causes flakes we can refactor server.go to accept a pre-opened listener.
 	ports := make([]int, numClusterInstances)
 	for i := 0; i < numClusterInstances; i++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			panic(fmt.Sprintf("port pre-allocate: %v", err))
-		}
-		_, portStr, _ := net.SplitHostPort(l.Addr().String())
-		port, _ := strconv.Atoi(portStr)
-		ports[i] = port
-		l.Close()
+		ports[i] = freePort()
 	}
 
 	s.instanceAddrs = make([]string, numClusterInstances)
@@ -98,6 +106,7 @@ func (s *clusterBaseTestSuite) SetupSuite() {
 		configuration.ServerHost = "127.0.0.1"
 		configuration.ServerPort = ports[i]
 		configuration.InstanceAddr = s.instanceAddrs[i]
+		configuration.Cluster = s.settings
 		configuration.ValkeyURL = fmt.Sprintf("redis://%s", s.valkey.Addr())
 		server := wsgw.NewServer(
 			configuration,
@@ -177,4 +186,14 @@ func (s *clusterBaseTestSuite) getCall(connId contract.ConnectionID, callIndex i
 
 func (s *clusterBaseTestSuite) assertArguments(call *mock.Call, objects ...interface{}) {
 	call.Arguments.Assert(s.T(), objects...)
+}
+
+// postTo POSTs to the path of the instance at instanceUrl, as the app would, and returns the status of the answer.
+func (s *clusterBaseTestSuite) postTo(ctx context.Context, instanceUrl string, path string, connId contract.ConnectionID) int {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s%s/%s", instanceUrl, path, connId), nil)
+	s.Require().NoError(err)
+	response, err := http.DefaultClient.Do(request)
+	s.Require().NoError(err)
+	response.Body.Close()
+	return response.StatusCode
 }

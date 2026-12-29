@@ -66,4 +66,6 @@ The unit tests and the integration tests live in `internal/`, the end-to-end tes
 - **Unit tests** are in `package wsgw`.
 - **Integration tests** are in `package wsgw_test`, in the files named `*_integration_test.go`. Their helpers are in `integration_*_test.go`. They use testify suites that spin up a real WSGW server instance alongside a mock backend app (`test/mockapp/`). The unexported names they need are exposed in `internal/export_test.go`.
 
-Tests must run with `-parallel 1` for isolation. Suite names: `TestConnectingTestSuite`, `TestMessagesTestSuite`, `TestOpenedTooLateTestSuite`, `TestClusterSupportTestSuite`.
+Tests must run with `-parallel 1` for isolation. Suite names: `TestConnectingTestSuite`, `TestMessagesTestSuite`, `TestOpenedTooLateTestSuite`, `TestClusterSupportTestSuite`, `TestClusterFailureTestSuite`.
+
+The two cluster suites run on miniredis, and again on a real Valkey as `TestClusterSupportOnRealValkeyTestSuite` and `TestClusterFailureOnRealValkeyTestSuite`. Those start `valkey-server` themselves, and are skipped if it isn't installed. In the failure suite, the instances that get killed are processes of their own: the test binary, started as a gateway (see `TestMain`).

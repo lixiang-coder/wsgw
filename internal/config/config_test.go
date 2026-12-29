@@ -61,6 +61,24 @@ func TestRelaySettings(t *testing.T) {
 	require.Panics(t, func() { GetConfig(nil) })
 }
 
+func TestClusterSettings(t *testing.T) {
+	require.Equal(t, DefaultClusterSettings, GetConfig(nil).Cluster)
+
+	t.Setenv("WSGW_HEARTBEAT_INTERVAL", "PT1S")
+	t.Setenv("WSGW_HEARTBEAT_TTL", "PT4S")
+	t.Setenv("WSGW_SWEEP_INTERVAL", "PT2S")
+	t.Setenv("WSGW_RECONCILE_INTERVAL", "PT3S")
+	require.Equal(t, ClusterSettings{
+		HeartbeatInterval: time.Second,
+		HeartbeatTTL:      4 * time.Second,
+		SweepInterval:     2 * time.Second,
+		ReconcileInterval: 3 * time.Second,
+	}, GetConfig(nil).Cluster)
+
+	t.Setenv("WSGW_HEARTBEAT_TTL", "PT1S")
+	require.Panics(t, func() { GetConfig(nil) }, "the heartbeat would expire before it is renewed")
+}
+
 func TestShutdownTimeout(t *testing.T) {
 	require.Equal(t, 20*time.Second, GetConfig(nil).ShutdownTimeout)
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 	wsgw "wsgw/internal"
+	"wsgw/internal/config"
 	"wsgw/internal/contract"
 	"wsgw/pkgs/logging"
 	"wsgw/test/mockapp"
@@ -27,12 +28,21 @@ type clusterSupportTestSuite struct {
 }
 
 func TestClusterSupportTestSuite(t *testing.T) {
-	logger := logging.Get().Level(zerolog.DebugLevel).With().Str("unit", "TestClusterSupportTestSuite").Logger()
+	runClusterSupportTestSuite(t, startMiniredis)
+}
+
+func TestClusterSupportOnRealValkeyTestSuite(t *testing.T) {
+	requireValkeyServer(t)
+	runClusterSupportTestSuite(t, startRealValkey)
+}
+
+func runClusterSupportTestSuite(t *testing.T, startValkey func() valkeyServer) {
+	logger := logging.Get().Level(zerolog.DebugLevel).With().Str("unit", t.Name()).Logger()
 	ctx := logger.WithContext(context.Background())
 	suite.Run(
 		t,
 		&clusterSupportTestSuite{
-			clusterBaseTestSuite: NewClusterBaseTestSuite(ctx),
+			clusterBaseTestSuite: NewClusterBaseTestSuite(ctx, startValkey, config.DefaultClusterSettings),
 		},
 	)
 }
@@ -269,16 +279,6 @@ func (s *clusterSupportTestSuite) runForwardPushAndRelay(ctx context.Context, ow
 		}
 	}
 	s.Equal(msgsToRelay, msgsRelayed)
-}
-
-// postTo POSTs to the path of the instance at instanceUrl, as the app would, and returns the status of the answer.
-func (s *clusterSupportTestSuite) postTo(ctx context.Context, instanceUrl string, path string, connId contract.ConnectionID) int {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s%s/%s", instanceUrl, path, connId), nil)
-	s.Require().NoError(err)
-	response, err := http.DefaultClient.Do(request)
-	s.Require().NoError(err)
-	response.Body.Close()
-	return response.StatusCode
 }
 
 // TestDisconnectViaPeer: the app may ask any instance to close a connection.

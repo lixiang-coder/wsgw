@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"wsgw/internal/appclient"
 	"wsgw/internal/config"
 	"wsgw/internal/contract"
 	"wsgw/pkgs/httppool"
@@ -32,7 +31,7 @@ import (
 //   wsgw:owner:{connId}          STRING ownerId            — fast lookup when forwarding
 //   wsgw:connections:{ownerId}   SET    connId             — the owner's connections, used by the sweeper
 //   wsgw:heartbeat:{ownerId}     STRING ts (TTL)           — owner liveness
-//   wsgw:sweeper:lock            STRING holder's ownerId (TTL) — at-most-one sweeper at a time
+//   wsgw:sweeper:turn            STRING ownerId (TTL)      — whose turn it is to sweep
 //
 // The owner-string and the entry among the owner's connections are written together via MULTI/EXEC on
 // register/deregister. The latter exists so that the sweeper can answer "what does this
@@ -50,29 +49,19 @@ const (
 	keyOwner        = keyPrefix + "owner:"
 	keyConnsByOwner = keyPrefix + "connections:"
 	keyHeartbeat    = keyPrefix + "heartbeat:"
-	keySweepLock    = keyPrefix + "sweeper:lock"
+	keySweepTurn    = keyPrefix + "sweeper:turn"
 )
 
-// Tunables. Heartbeat TTL is 3× the heartbeat interval so a single missed write doesn't
-// trip the sweeper. Sweeper interval is independent of heartbeat — it sets the upper
-// bound on how quickly we discover a dead instance after its heartbeat has expired.
+// The intervals of the loops are settings: see config.ClusterSettings.
 const (
-	heartbeatInterval = 5 * time.Second
-	heartbeatTTL      = 15 * time.Second
-	sweepInterval     = 10 * time.Second
-	sweepLockTTL      = 30 * time.Second
-	// reconcileInterval bounds how long a wrong registration in Valkey can last. See reconcile.
-	reconcileInterval = 10 * time.Second
-	// reconcileBatchSize is how many connections one Valkey command of reconcile is about, at most.
-	reconcileBatchSize = 500
+	// valkeyBatchSize is how many connections one Valkey command of the sweeper or of reconcile is about, at most.
+	valkeyBatchSize = 500
 	// valkeyTimeout bounds the Valkey commands that a client or the app waits for.
 	valkeyTimeout = 2 * time.Second
 	// peerConnectTimeout is how long reaching the owner may take: a dead one is to be noticed quickly.
 	peerConnectTimeout = 2 * time.Second
 	// peerAnswerMargin is what the owner gets to answer a push, on top of the longest that the push may wait there.
 	peerAnswerMargin = 5 * time.Second
-	// reapNotifyTimeout bounds the notification of the app about one connection of a dead owner.
-	reapNotifyTimeout = 2 * time.Second
 )
 
 var errOwnerNotFound = errors.New("connection owner not found")
@@ -87,11 +76,11 @@ type ClusterSupport struct {
 	// myId is the ownerId of this instance. See the key layout above.
 	myId       string
 	httpScheme string
-	app        *appclient.Client
 	// peerClient sends the requests to the other instances.
 	peerClient *http.Client
 	// peerAnswerTimeout is how long the owner has to answer a forwarded request.
 	peerAnswerTimeout time.Duration
+	settings          config.ClusterSettings
 	metrics           clusterMetrics
 
 	// myConns are the connections that should be registered in Valkey for this instance. A connection is here from just
@@ -104,9 +93,8 @@ type ClusterSupport struct {
 	wg        sync.WaitGroup
 }
 
-// NewClusterSupport returns nil if cluster mode is disabled. The sweeper needs app to tell it about the connections of
-// dead instances.
-func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSupport {
+// NewClusterSupport returns nil if cluster mode is disabled.
+func NewClusterSupport(conf config.Config) *ClusterSupport {
 	if len(conf.ValkeyURL) == 0 {
 		return nil
 	}
@@ -160,11 +148,11 @@ func NewClusterSupport(conf config.Config, app *appclient.Client) *ClusterSuppor
 		client:     client,
 		myId:       newOwnerId(myAddr),
 		httpScheme: scheme,
-		app:        app,
 		peerClient: peerClient,
 		// Not shorter than what a push can take at the owner. Otherwise, the app could be told that a push failed, which
 		// is delivered later.
 		peerAnswerTimeout: conf.Push.RegistrationWaitTimeout + conf.Push.SendLockTimeout + defaultClientWriteTimeout + peerAnswerMargin,
+		settings:          conf.Cluster,
 		metrics:           newClusterMetrics(),
 		myConns:           make(map[contract.ConnectionID]struct{}),
 		stopLoops:         func() {},
@@ -376,7 +364,7 @@ func (c *ClusterSupport) lookUpOwner(ctx context.Context, connId contract.Connec
 func (c *ClusterSupport) heartbeatLoop(ctx context.Context) {
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.heartbeat").Logger()
 
-	t := time.NewTicker(heartbeatInterval)
+	t := time.NewTicker(c.settings.HeartbeatInterval)
 	defer t.Stop()
 
 	for {
@@ -395,14 +383,14 @@ func (c *ClusterSupport) writeHeartbeat(ctx context.Context) error {
 	cmd := c.client.B().Set().
 		Key(keyHeartbeat + c.myId).
 		Value(strconv.FormatInt(time.Now().Unix(), 10)).
-		ExSeconds(int64(heartbeatTTL.Seconds())).
+		PxMilliseconds(c.settings.HeartbeatTTL.Milliseconds()).
 		Build()
 	return c.client.Do(ctx, cmd).Error()
 }
 
 func (c *ClusterSupport) sweeperLoop(ctx context.Context) {
 
-	t := time.NewTicker(sweepInterval)
+	t := time.NewTicker(c.settings.SweepInterval)
 	defer t.Stop()
 
 	for {
@@ -415,38 +403,61 @@ func (c *ClusterSupport) sweeperLoop(ctx context.Context) {
 	}
 }
 
-// sweepOnce runs a sweep, unless another instance is at it, and records how it went.
-func (c *ClusterSupport) sweepOnce(ctx context.Context) {
-	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Logger()
-
-	// At-most-one sweeper across the cluster. NX with TTL means a crashed sweeper
-	// auto-releases the lock when the TTL expires.
-	acquireCmd := c.client.B().Set().
-		Key(keySweepLock).
-		Value(c.myId).
-		Nx().
-		ExSeconds(int64(sweepLockTTL.Seconds())).
-		Build()
-	err := c.client.Do(ctx, acquireCmd).Error()
-	if valkey.IsValkeyNil(err) {
-		// NX failed: another instance holds the lock.
-		return
-	}
-	if err != nil {
-		logger.Warn().Err(err).Msg("sweep lock acquire failed")
-		return
-	}
-	defer c.releaseSweepLock(ctx)
-
+// sweepOnce runs a sweep if it is this instance's turn, and records how it went.
+func (c *ClusterSupport) sweepOnce(loopCtx context.Context) {
 	start := time.Now()
-	err = c.sweep(ctx)
-	if ctx.Err() != nil {
-		return // a sweep cut short by Stop says nothing about how long sweeps take
-	}
-	c.metrics.sweepFinished(ctx, start, err)
+	ctx, cancel := context.WithTimeout(loopCtx, c.sweepTurnDuration())
+	defer cancel()
+
+	ours, err := c.takeSweepTurn(ctx)
 	if err != nil {
+		c.recordSweep(loopCtx, start, err)
+		return
+	}
+	if !ours {
+		return
+	}
+	err = c.sweep(ctx)
+	c.recordSweep(loopCtx, start, err)
+}
+
+// recordSweep counts and logs how a sweep ended, unless it was cut short by Stop: that says nothing about how long
+// sweeps take.
+func (c *ClusterSupport) recordSweep(loopCtx context.Context, start time.Time, err error) {
+	if loopCtx.Err() != nil {
+		return
+	}
+	c.metrics.sweepFinished(loopCtx, start, err)
+	if err != nil {
+		logger := zerolog.Ctx(loopCtx).With().Str("unit", "cluster.sweeper").Logger()
 		logger.Warn().Err(err).Msg("sweep failed")
 	}
+}
+
+// takeSweepTurn tries to take the turn to sweep in this interval. It returns:
+//   - true if this instance has got the turn;
+//   - false without an error if it is another instance's turn;
+//   - an error if Valkey couldn't be asked, so that it isn't known whose turn it is.
+//
+// The turn isn't given back: it expires, so that the others don't do the same work again. If the instance crashes,
+// another one takes the next turn. Turns only save work: sweeps that overlap would do no harm, since they only delete
+// entries.
+func (c *ClusterSupport) takeSweepTurn(ctx context.Context) (ours bool, err error) {
+	cmd := c.client.B().Set().Key(keySweepTurn).Value(c.myId).Nx().PxMilliseconds(c.sweepTurnDuration().Milliseconds()).Build()
+	switch err := c.client.Do(ctx, cmd).Error(); {
+	case err == nil:
+		return true, nil
+	case valkey.IsValkeyNil(err): // Valkey's null: the key exists, so it is another instance's turn
+		return false, nil
+	default:
+		return false, fmt.Errorf("take the sweep turn: %w", err)
+	}
+}
+
+// sweepTurnDuration is how long a turn lasts, and how long a sweep may take. It is shorter than the interval, so that a
+// turn is over by the next tick of the instance that took it.
+func (c *ClusterSupport) sweepTurnDuration() time.Duration {
+	return c.settings.SweepInterval * 9 / 10
 }
 
 // sweep reaps the connections of the dead owners. An owner that can't be reaped doesn't keep it from going on with the
@@ -476,18 +487,8 @@ func (c *ClusterSupport) sweep(ctx context.Context) error {
 	}
 }
 
-// releaseSweepLock deletes the lock only if we still hold it (otherwise we'd risk
-// freeing a successor sweeper's lock if our work overran the TTL). The check-and-del
-// is done in a Lua script to keep it atomic.
-func (c *ClusterSupport) releaseSweepLock(ctx context.Context) {
-	const script = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
-	cmd := c.client.B().Eval().Script(script).Numkeys(1).Key(keySweepLock).Arg(c.myId).Build()
-	// Also when the sweep was cut short by Stop
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), valkeyTimeout)
-	defer cancel()
-	_ = c.client.Do(ctx, cmd).Error()
-}
-
+// reapIfDead deletes the entries of the owner's connections if the owner has no heartbeat. From then on, a push to them
+// gets 410 instead of 502, which is how the app learns that they are gone: it isn't notified.
 func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 	exists, err := c.client.Do(ctx, c.client.B().Exists().Key(keyHeartbeat+ownerId).Build()).AsInt64()
 	if err != nil {
@@ -498,7 +499,6 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 	}
 
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str("ownerId", ownerId).Logger()
-	c.metrics.deadOwners.Add(ctx, 1)
 	logger.Info().Msg("owner declared dead — reaping connections")
 
 	connIds, err := c.client.Do(ctx, c.client.B().Smembers().Key(keyConnsByOwner+ownerId).Build()).AsStrSlice()
@@ -506,47 +506,24 @@ func (c *ClusterSupport) reapIfDead(ctx context.Context, ownerId string) error {
 		return fmt.Errorf("smembers: %w", err)
 	}
 
-	for _, idStr := range connIds {
-		if ctx.Err() != nil {
-			return ctx.Err() // the rest is left to the next sweeper
+	// Another instance may be reaping the same owner: only what this one has really deleted is counted.
+	for connIdBatch := range slices.Chunk(connIds, valkeyBatchSize) {
+		deleted, err := c.client.Do(ctx, c.client.B().Del().Key(ownerKeys(connIdBatch)...).Build()).AsInt64()
+		if err != nil {
+			return fmt.Errorf("delete owner keys: %w", err) // the owner's connections stay, for the next sweep to go on with
 		}
-		c.notifyDisconnected(ctx, contract.ConnectionID(idStr))
-		if ctx.Err() != nil {
-			return ctx.Err() // the app may not have been notified: this one is left to the next sweeper, too
-		}
-		c.metrics.reapedConnections.Add(ctx, 1)
-		if err := c.client.Do(ctx, c.client.B().Del().Key(keyOwner+idStr).Build()).Error(); err != nil {
-			logger.Warn().Err(err).Str(contract.ConnectionIDKey, idStr).Msg("failed to delete owner key")
-		}
+		c.metrics.reapedConnections.Add(ctx, deleted)
 	}
-	if err := c.client.Do(ctx, c.client.B().Del().Key(keyConnsByOwner+ownerId).Build()).Error(); err != nil {
-		logger.Warn().Err(err).Msg("failed to delete the owner's connections")
+	deleted, err := c.client.Do(ctx, c.client.B().Del().Key(keyConnsByOwner+ownerId).Build()).AsInt64()
+	if err != nil {
+		return fmt.Errorf("delete the owner's connections: %w", err)
 	}
+	c.metrics.reapedOwners.Add(ctx, deleted)
 	return nil
 }
 
-// notifyDisconnected fires POST /ws/disconnected/{connectionId} for a connection whose owner died. Best-effort: if the
-// app refuses it or times out, we still proceed with the Valkey cleanup. The headers of the client's connect request,
-// which the owner would send along, are lost with the owner.
-func (c *ClusterSupport) notifyDisconnected(ctx context.Context, connId contract.ConnectionID) {
-	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.sweeper").Str(contract.ConnectionIDKey, string(connId)).Logger()
-
-	status, err := c.app.Send(ctx, http.MethodPost, c.app.DisconnectedURL(connId), nil, http.Header{}, reapNotifyTimeout)
-	if err != nil {
-		if ctx.Err() == nil { // otherwise, it is this instance that gave up, and the next sweeper notifies the app
-			c.metrics.countReapNotifyFailure(ctx, notifyErrorReason(err))
-		}
-		logger.Warn().Err(err).AnErr("cause", errors.Unwrap(err)).Msg("disconnect notify HTTP failed")
-		return
-	}
-	if !appclient.IsSuccess(status) {
-		c.metrics.countReapNotifyFailure(ctx, failureReason(status))
-		logger.Warn().Int("status", status).Msg("the app refused the disconnect notification")
-	}
-}
-
 func (c *ClusterSupport) reconcilerLoop(ctx context.Context) {
-	t := time.NewTicker(reconcileInterval)
+	t := time.NewTicker(c.settings.ReconcileInterval)
 	defer t.Stop()
 
 	for {
@@ -579,7 +556,7 @@ func (c *ClusterSupport) reconcileOnce(ctx context.Context) {
 //   - It registers the connections again whose entries are missing, because the registration failed, Valkey lost its
 //     data, or a peer took this instance for dead.
 func (c *ClusterSupport) reconcile(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, reconcileInterval)
+	ctx, cancel := context.WithTimeout(ctx, c.settings.ReconcileInterval)
 	defer cancel()
 	logger := zerolog.Ctx(ctx).With().Str("unit", "cluster.reconciler").Logger()
 
@@ -645,7 +622,7 @@ func (c *ClusterSupport) snapshotMyConns() map[contract.ConnectionID]struct{} {
 // withoutOwnerKey returns those of the connections that have no owner key.
 func (c *ClusterSupport) withoutOwnerKey(ctx context.Context, connIds []string) ([]string, error) {
 	var without []string
-	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+	for connIdBatch := range slices.Chunk(connIds, valkeyBatchSize) {
 		owners, err := c.client.Do(ctx, c.client.B().Mget().Key(ownerKeys(connIdBatch)...).Build()).ToArray()
 		if err != nil {
 			return nil, fmt.Errorf("mget: %w", err)
@@ -667,7 +644,7 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 		return fmt.Errorf("heartbeat: %w", err)
 	}
 
-	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+	for connIdBatch := range slices.Chunk(connIds, valkeyBatchSize) {
 		persistOwners := c.client.B().Mset().KeyValue()
 		persistMine := c.client.B().Sadd().Key(keyConnsByOwner + c.myId).Member(connIdBatch...).Build()
 		for _, connId := range connIdBatch {
@@ -686,7 +663,7 @@ func (c *ClusterSupport) registerAgain(ctx context.Context, connIds []string) er
 
 // removeEntries deletes the entries of the connections, which are registered for this instance.
 func (c *ClusterSupport) removeEntries(ctx context.Context, connIds []string) error {
-	for connIdBatch := range slices.Chunk(connIds, reconcileBatchSize) {
+	for connIdBatch := range slices.Chunk(connIds, valkeyBatchSize) {
 		resps := c.client.DoMulti(ctx,
 			c.client.B().Del().Key(ownerKeys(connIdBatch)...).Build(),
 			c.client.B().Srem().Key(keyConnsByOwner+c.myId).Member(connIdBatch...).Build(),

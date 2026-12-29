@@ -2,9 +2,7 @@ package wsgw
 
 import (
 	"context"
-	"errors"
 	"time"
-	"wsgw/internal/appclient"
 	"wsgw/internal/config"
 	"wsgw/pkgs/monitoring"
 
@@ -26,14 +24,13 @@ const (
 	forwardRequestInvalid    forwardOutcome = "error"         // the request to the owner couldn't be created
 )
 
-// A sweep takes a few milliseconds if every owner is alive, and up to reapNotifyTimeout for each connection of a dead one.
-var sweepDurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
+// A sweep takes a few milliseconds, and longer if there are many connections to reap.
+var sweepDurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
 type clusterMetrics struct {
 	sweepDuration        metric.Float64Histogram
-	deadOwners           metric.Int64Counter
+	reapedOwners         metric.Int64Counter
 	reapedConnections    metric.Int64Counter
-	reapNotifyFailures   metric.Int64Counter
 	forwards             metric.Int64Counter
 	registrationFailures metric.Int64Counter
 	reconcileDuration    metric.Float64Histogram
@@ -51,15 +48,14 @@ func newClusterMetrics() clusterMetrics {
 	reconcileDuration, err := otel.Meter(config.OtelScope).Float64Histogram("wsgw.cluster.reconcile.duration",
 		metric.WithDescription("How long it takes to compare this instance's registrations in Valkey with its connections, and to correct them, by outcome"),
 		metric.WithUnit("s"),
-		metric.WithExplicitBucketBoundaries(pushDurationBuckets...)) // up to 10 s, as reconcileInterval
+		metric.WithExplicitBucketBoundaries(pushDurationBuckets...)) // up to 10 s, as the default ReconcileInterval
 	if err != nil {
 		panic(err)
 	}
 	return clusterMetrics{
 		sweepDuration:        sweepDuration,
-		deadOwners:           monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.dead_owners", "Dead instances found by the sweeper; again in the next sweep, if they couldn't be cleaned up"),
+		reapedOwners:         monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.reaped_owners", "Dead instances that the sweeper cleaned up after"),
 		reapedConnections:    monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.reaped_connections", "Connections of dead instances that the sweeper cleaned up"),
-		reapNotifyFailures:   monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.reap.notification_failures", "Reaped connections whose end the app couldn't be notified of, by reason"),
 		forwards:             monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.forwards", "Requests of the app for connections that this instance doesn't have, by path and outcome"),
 		registrationFailures: monitoring.CreateCounter(config.OtelScope, "wsgw.cluster.registration_failures", "Failures to register or deregister a connection in Valkey, by operation"),
 		reconcileDuration:    reconcileDuration,
@@ -97,21 +93,4 @@ func (m *clusterMetrics) reconcileFinished(ctx context.Context, start time.Time,
 // "removed" if they were stale.
 func (m *clusterMetrics) countReconciled(ctx context.Context, correction string, connections int) {
 	m.reconciled.Add(ctx, int64(connections), metric.WithAttributes(attribute.String("correction", correction)))
-}
-
-func (m *clusterMetrics) countReapNotifyFailure(ctx context.Context, reason string) {
-	m.reapNotifyFailures.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
-}
-
-// notifyErrorReason tells why the app didn't answer a notification.
-func notifyErrorReason(err error) string {
-	var timeout appclient.TimeoutError
-	switch {
-	case errors.As(err, &timeout):
-		return "timeout"
-	case errors.Is(err, appclient.ErrUnreachable):
-		return "unreachable"
-	default:
-		return "other"
-	}
 }
