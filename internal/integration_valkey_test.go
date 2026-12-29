@@ -31,8 +31,8 @@ type valkeyServer interface {
 // connections.
 type miniredisServer struct {
 	*miniredis.Miniredis
-	stopClock context.CancelFunc
-	clock     sync.WaitGroup
+	stopClock    context.CancelFunc
+	clockStopped sync.WaitGroup
 }
 
 func startMiniredis() valkeyServer {
@@ -42,7 +42,7 @@ func startMiniredis() valkeyServer {
 	}
 	ctx, stopClock := context.WithCancel(context.Background())
 	m := &miniredisServer{Miniredis: server, stopClock: stopClock}
-	m.clock.Go(func() {
+	m.clockStopped.Go(func() {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 		last := time.Now()
@@ -51,6 +51,7 @@ func startMiniredis() valkeyServer {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
+				// This is what makes the keys expire: miniredis' own time stands still.
 				server.FastForward(now.Sub(last))
 				last = now
 			}
@@ -69,7 +70,7 @@ func (m *miniredisServer) Resume() {
 
 func (m *miniredisServer) Close() {
 	m.stopClock()
-	m.clock.Wait()
+	m.clockStopped.Wait()
 	m.Miniredis.Close()
 }
 
