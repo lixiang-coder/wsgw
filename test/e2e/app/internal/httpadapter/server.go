@@ -14,7 +14,6 @@ import (
 	"wsgw/internal/contract"
 	"wsgw/pkgs/logging"
 	"wsgw/pkgs/monitoring"
-	"wsgw/pkgs/version_info"
 	"wsgw/test/e2e/app/internal/config"
 	"wsgw/test/e2e/app/internal/conntrack"
 	"wsgw/test/e2e/app/pgks/security"
@@ -111,7 +110,7 @@ func (s *server) initEndpoints(ctx context.Context, conf config.Config) *gin.Eng
 	)
 
 	rootEngine.GET("/app-info", func(c *gin.Context) {
-		c.JSON(200, version_info.GetVersionInfo(config.GetVersionData()))
+		c.JSON(200, config.GetVersionInfo())
 	})
 
 	logger.Debug().Msg("Creating authorized group....")

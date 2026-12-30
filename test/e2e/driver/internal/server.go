@@ -12,7 +12,6 @@ import (
 	"time"
 	"wsgw/pkgs/logging"
 	"wsgw/pkgs/monitoring"
-	"wsgw/pkgs/version_info"
 	"wsgw/test/e2e/app/pgks/security"
 	"wsgw/test/e2e/driver/internal/config"
 
@@ -66,7 +65,7 @@ func initEndpoints(conf config.Config) *gin.Engine {
 	rootEngine.Use(sessions.Sessions("mysession", memstore.NewStore([]byte("secret"))))
 
 	rootEngine.GET("/app-info", func(c *gin.Context) {
-		c.JSON(200, version_info.GetVersionInfo(config.GetVersionData()))
+		c.JSON(200, config.GetVersionInfo())
 	})
 
 	authorizedGroup := rootEngine.Group("/")

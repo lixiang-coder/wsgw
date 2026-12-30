@@ -13,7 +13,6 @@ import (
 	"wsgw/internal/contract"
 	"wsgw/pkgs/logging"
 	"wsgw/pkgs/monitoring"
-	"wsgw/pkgs/version_info"
 
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
@@ -149,7 +148,7 @@ func createWsgwRequestHandler(configuration config.Config, app *appclient.Client
 	rootEngine.Use(monitoring.NewOtelTraceExtraction())
 
 	rootEngine.GET("/app-info", func(c *gin.Context) {
-		c.JSON(200, version_info.GetVersionInfo(config.GetVersionData()))
+		c.JSON(200, config.GetVersionInfo())
 	})
 
 	wsConns := newWsConnections(configuration.Push)

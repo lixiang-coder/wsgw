@@ -29,20 +29,11 @@ tasks:
             -p 5432:5432 \
             postgres:17-alpine
         fi
-  version-data:
-    cmds:
-      - echo "APPLICATION=WebSocket Gateway / End-to-end Test / Application" > internal/config/version_data.txt
-      - echo VERSION=0.0.1 >> internal/config/version_data.txt
-      - printf "TIME=" >> internal/config/version_data.txt
-      - echo {{now}} >> internal/config/version_data.txt
-      - printf "COMMIT=" >> internal/config/version_data.txt
-      - git rev-parse HEAD >> internal/config/version_data.txt
   app:
     cmds:
-      - task: version-data
       - |
         cd ./cmd
-        GOOS=linux GOARCH=amd64 go build -tags lambda.norpc -o app ./...
+        GOOS=linux GOARCH=amd64 go build -tags lambda.norpc -ldflags "-X wsgw/pkgs/version_info.buildTime={{dateInZone "2006-01-02T15:04:05Z" now "UTC"}}" -o app ./...
   with-web:
     cmds:
       - rm -rf "{{.WEB_DIST_TARGET}}/{index.html,assets}" || echo "No files to remove in {{.WEB_DIST_TARGET}}"

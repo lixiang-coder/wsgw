@@ -38,7 +38,7 @@ func main() {
 
 	for _, value := range os.Args {
 		if value == "-v" || value == "--version" {
-			fmt.Print(config.GetVersionData())
+			fmt.Print(config.GetVersionInfo())
 			serverWanted = false
 		}
 	}
