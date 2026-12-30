@@ -1,6 +1,5 @@
 .task
 wsgw
-version_data.txt
 .vite/
 fswatch.pid
 wsgw-e2e-app

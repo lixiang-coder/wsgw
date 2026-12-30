@@ -2,44 +2,61 @@ package version_info
 
 import (
 	"fmt"
-	"os"
-	"strings"
+	"runtime/debug"
 )
+
+const unknown = "unknown"
+
+// buildTime is set by the build tasks, with the linker flag -X.
+var buildTime = unknown
 
 // VersionInfo holds information about the application's version
 type VersionInfo struct {
 	Application string `json:"application"`
 	Version     string `json:"version"`
 	Commit      string `json:"commit"`
-	BuildTime   string `json:"buildTime"`
+	CommitTime  string `json:"commitTime"`
+	// Modified tells whether there were uncommitted changes at the time of the build.
+	Modified  bool   `json:"modified"`
+	BuildTime string `json:"buildTime"`
 }
 
-func getVersionProperty(versionData string, key string) string {
-	lines := strings.SplitSeq(versionData, "\n")
-	for line := range lines {
-		fmt.Fprintf(os.Stderr, "key: %s, line: %#v\n", key, line)
-		if strings.Index(line, key) == 0 {
-			return strings.Split(line, "=")[1]
-		}
+// GetVersionInfo returns basic information about the application. The commit is what Go recorded in the executable:
+// it's unknown in tests and in builds outside a git repository.
+func GetVersionInfo(application string, version string) VersionInfo {
+	var settings []debug.BuildSetting
+	if buildInfo, ok := debug.ReadBuildInfo(); ok {
+		settings = buildInfo.Settings
 	}
-	return ""
+	return newVersionInfo(application, version, settings)
 }
 
-// GetVersionInfo returns basic information about the application
-func GetVersionInfo(versionData string) VersionInfo {
-	application := getVersionProperty(versionData, "APPLICATION")
-	version := getVersionProperty(versionData, "VERSION")
-	commit := getVersionProperty(versionData, "COMMIT")
-	time := getVersionProperty(versionData, "TIME")
-
+func newVersionInfo(application string, version string, settings []debug.BuildSetting) VersionInfo {
 	versionInfo := VersionInfo{
 		Application: application,
 		Version:     version,
-		Commit:      commit,
-		BuildTime:   time,
+		Commit:      unknown,
+		CommitTime:  unknown,
+		BuildTime:   buildTime,
 	}
 
-	fmt.Fprintf(os.Stderr, "versionInfo: %#v", versionInfo)
+	for _, setting := range settings {
+		switch setting.Key {
+		case "vcs.revision":
+			versionInfo.Commit = setting.Value
+		case "vcs.time":
+			versionInfo.CommitTime = setting.Value
+		case "vcs.modified":
+			versionInfo.Modified = setting.Value == "true"
+		}
+	}
 
 	return versionInfo
+}
+
+func (v VersionInfo) String() string {
+	return fmt.Sprintf(
+		"APPLICATION=%s\nVERSION=%s\nCOMMIT=%s\nCOMMIT_TIME=%s\nMODIFIED=%t\nBUILD_TIME=%s\n",
+		v.Application, v.Version, v.Commit, v.CommitTime, v.Modified, v.BuildTime,
+	)
 }
