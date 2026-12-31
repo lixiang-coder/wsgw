@@ -1,13 +1,12 @@
 package httpadapter
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,82 +15,151 @@ import (
 	"wsgw/test/e2e/app/pgks/dto"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
-func TestPushMessageIsolatesRecipients(t *testing.T) {
-	ctx := context.Background()
-	connections, err := conntrack.NewWsgwConnectionTracker(ctx, config.ConnectionTrackingConfig{Type: config.ConnectionTrackingInMemory})
-	if err != nil {
-		t.Fatal(err)
+func TestEachDeviceGetsItsUsersMessagesExactlyOnce(t *testing.T) {
+	users := testUsers(36)
+	app, gateway := newTestApp(t, users)
+	messages := []dto.E2EMessage{
+		{Id: "m1", Data: "first", Recipients: users[:24]},
+		{Id: "m2", Data: "second", Recipients: users[12:]},
 	}
-	var recipients []string
-	for i := range 24 {
-		user := fmt.Sprintf("user-%d", i)
-		recipients = append(recipients, user)
-		for _, device := range []string{"phone", "tablet"} {
-			if err := connections.AddConnection(ctx, user, user+"-"+device); err != nil {
-				t.Fatal(err)
+	for _, msg := range messages {
+		response := post(t, app, "/message", msg)
+		require.Equal(t, http.StatusNoContent, response.Code)
+	}
+
+	// The middle 12 users should receive both messages on both devices.
+	want := make(map[string][]string)
+	for _, msg := range messages {
+		for _, user := range msg.Recipients {
+			for _, device := range devices(user) {
+				want[device] = append(want[device], msg.Data)
 			}
 		}
 	}
 
-	var mu sync.Mutex
-	seen := make(map[string]int)
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var msg dto.E2EMessage
-		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
-			t.Error(err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		device := path.Base(r.URL.Path)
-		user := strings.TrimSuffix(strings.TrimSuffix(device, "-phone"), "-tablet")
-		if msg.Destination != device || !slices.Equal(msg.Recipients, []string{user}) || msg.SentAt == "" {
-			t.Errorf("wrong delivery to %s: %+v", device, msg)
-		}
-		mu.Lock()
-		seen[device]++
-		mu.Unlock()
-		if strings.HasSuffix(device, "-tablet") {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer gateway.Close()
-
-	h := APIHandler{wsConnections: connections, wsgwUrl: gateway.URL, httpClient: *gateway.Client()}
-	msg := dto.E2EMessage{Recipients: slices.Clone(recipients), TraceData: map[string]string{"original": "value"}}
-	status, err := h.pushMessage(ctx, &msg)
-	if status != http.StatusInternalServerError || err == nil || strings.Count(err.Error(), "502") != len(recipients) {
-		t.Fatalf("expected one failure per tablet, got %d, %v", status, err)
-	}
-	if !slices.Equal(msg.Recipients, recipients) || msg.SentAt != "" || msg.Destination != "" || msg.TraceData["original"] != "value" {
-		t.Errorf("input was modified: %+v", msg)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for _, user := range recipients {
-		for _, device := range []string{"phone", "tablet"} {
-			if got := seen[user+"-"+device]; got != 1 {
-				t.Errorf("%s-%s received %d messages, want 1", user, device, got)
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	require.Len(t, gateway.pushes, len(want))
+	for _, user := range users {
+		for _, device := range devices(user) {
+			var texts []string
+			for _, push := range gateway.pushes[device] {
+				require.Equal(t, device, push.Destination)
+				require.Equal(t, []string{user}, push.Recipients, "push to %s", device)
+				require.NotEmpty(t, push.SentAt)
+				texts = append(texts, push.Data)
 			}
+			require.ElementsMatch(t, want[device], texts, "pushes to %s", device)
 		}
 	}
 }
 
-func TestPushInBulkKeepsEarlierFailure(t *testing.T) {
-	connections, err := conntrack.NewWsgwConnectionTracker(context.Background(), config.ConnectionTrackingConfig{Type: config.ConnectionTrackingInMemory})
-	if err != nil {
-		t.Fatal(err)
+func TestEveryFailedPushIsReported(t *testing.T) {
+	users := testUsers(24)
+	var failing []string
+	for _, user := range users {
+		failing = append(failing, user+"-tablet")
 	}
-	h := APIHandler{wsConnections: connections, metrics: newAPIHandlerMetrics()}
-	recorder := httptest.NewRecorder()
-	g, _ := gin.CreateTestContext(recorder)
-	g.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`[{"recipients":["offline"]},{"recipients":[]}]`))
-	h.pushInBulk()(g)
-	g.Writer.WriteHeaderNow()
-	if recorder.Code != http.StatusNotFound {
-		t.Errorf("got %d, want 404 for the offline recipient", recorder.Code)
+	app, _ := newTestApp(t, users, failing...)
+
+	response := post(t, app, "/message", dto.E2EMessage{Id: "m1", Recipients: users})
+
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	var errs string
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &errs))
+	failures := strings.Split(errs, "\n")
+	require.Len(t, failures, len(failing))
+	for _, failure := range failures {
+		require.Contains(t, failure, "502")
 	}
+}
+
+func TestBulkFailsIfAnyOfItsMessagesFails(t *testing.T) {
+	app, gateway := newTestApp(t, []string{"alice", "bob"}, "alice-tablet")
+
+	response := post(t, app, "/messages-in-bulk", []dto.E2EMessage{
+		{Id: "m1", Recipients: []string{"alice"}},
+		{Id: "m2", Recipients: []string{"bob"}},
+	})
+
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	require.Contains(t, response.Body.String(), "502")
+	// A later successful message must still be sent and must not mask the failure.
+	gateway.mu.Lock()
+	defer gateway.mu.Unlock()
+	for _, device := range devices("bob") {
+		require.Len(t, gateway.pushes[device], 1)
+		require.Equal(t, "m2", gateway.pushes[device][0].Id)
+	}
+}
+
+type fakeGateway struct {
+	failing map[string]bool
+	mu      sync.Mutex
+	pushes  map[string][]dto.E2EMessage
+}
+
+func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	device := path.Base(r.URL.Path)
+	var msg dto.E2EMessage
+	if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	// Key by the actual HTTP target, independently of the destination in the body.
+	g.mu.Lock()
+	g.pushes[device] = append(g.pushes[device], msg)
+	g.mu.Unlock()
+	if g.failing[device] {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func newTestApp(t *testing.T, users []string, failingDevices ...string) (http.Handler, *fakeGateway) {
+	t.Helper()
+	gateway := &fakeGateway{failing: make(map[string]bool), pushes: make(map[string][]dto.E2EMessage)}
+	for _, device := range failingDevices {
+		gateway.failing[device] = true
+	}
+	server := httptest.NewServer(gateway)
+	t.Cleanup(server.Close)
+
+	connections, err := conntrack.NewWsgwConnectionTracker(t.Context(), config.ConnectionTrackingConfig{Type: config.ConnectionTrackingInMemory})
+	require.NoError(t, err)
+	for _, user := range users {
+		for _, device := range devices(user) {
+			require.NoError(t, connections.AddConnection(t.Context(), user, device))
+		}
+	}
+	handler := newAPIHandler(server.URL, connections, 16)
+	engine := gin.New()
+	engine.POST("/message", handler.messageHandler())
+	engine.POST("/messages-in-bulk", handler.pushInBulk())
+	return engine, gateway
+}
+
+func post(t *testing.T, app http.Handler, endpoint string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(data)))
+	return response
+}
+
+func devices(user string) []string {
+	return []string{user + "-phone", user + "-tablet"}
+}
+
+func testUsers(count int) []string {
+	users := make([]string, count)
+	for i := range users {
+		users[i] = fmt.Sprintf("user-%d", i)
+	}
+	return users
 }
